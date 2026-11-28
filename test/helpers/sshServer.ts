@@ -8,7 +8,7 @@ import { fingerprintOf } from '../../src/connection';
 const { OPEN_MODE, STATUS_CODE } = utils.sftp;
 
 /**
- * Есть ли POSIX-окружение для выполнения скрипта распаковки (на Windows - Git Bash)
+ * Есть ли POSIX-окружение для выполнения скрипта распаковки (на Windows - Git Bash или busybox-w32)
  */
 export const hasPosixShell = () => {
   const result = spawnSync('sh', ['-c', 'command -v tar && command -v cp'], { encoding: 'utf8' });
@@ -16,13 +16,24 @@ export const hasPosixShell = () => {
 };
 
 /**
- * Каталог, который `sh` видит как /tmp (на Windows у Git Bash он свой)
+ * Каталог, который `sh` видит как /tmp. На Windows он зависит от того, какой sh первый в PATH:
+ * у Git Bash свой /tmp (путь даёт cygpath), busybox-w32 (например, из scoop) берёт /tmp в корне текущего диска,
+ * а его pwd сразу печатает путь Windows (C:/tmp)
  */
 export const localTmpForRemote = () => {
   if (process.platform !== 'win32') {
     return '/tmp';
   }
-  return spawnSync('cygpath', ['-w', '/tmp'], { encoding: 'utf8' }).stdout.trim();
+  const result = spawnSync('sh', ['-c', 'cygpath -w /tmp 2>/dev/null || (cd /tmp && pwd)'], { encoding: 'utf8' });
+  const dir = result.stdout?.trim();
+  if (result.status !== 0 || !dir || !/^[A-Za-z]:[\\/]/.test(dir)) {
+    throw new Error(
+      `Could not find the Windows directory that sh sees as /tmp: ${
+        dir || result.stderr || String(result.error?.message)
+      }`,
+    );
+  }
+  return path.normalize(dir);
 };
 
 // Запрос SFTP OPEN: флаги (utils.sftp.OPEN_MODE) и права, переданные при создании файла
@@ -71,7 +82,8 @@ export const startSshServer = async (
     throw parsed;
   }
   const fingerprint = fingerprintOf(parsed.getPublicSSH());
-  const remoteTmp = localTmpForRemote();
+  // Только по требованию: тестам без SFTP (например, через SOCKS-прокси) POSIX-окружение не нужно
+  let remoteTmp: string | undefined;
   const execCommands: string[] = [];
   const sftpOpens: SftpOpen[] = [];
   const sftpWriteSizes: number[] = [];
@@ -86,7 +98,9 @@ export const startSshServer = async (
   const clients = new Set<Connection>();
 
   const mapPath = (remotePath: string) =>
-    remotePath.startsWith('/tmp/') ? path.join(remoteTmp, remotePath.slice('/tmp/'.length)) : remotePath;
+    remotePath.startsWith('/tmp/')
+      ? path.join((remoteTmp ??= localTmpForRemote()), remotePath.slice('/tmp/'.length))
+      : remotePath;
 
   const server = new Server({ hostKeys: [hostKey.private] }, (client) => {
     clients.add(client);
