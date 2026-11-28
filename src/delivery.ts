@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { DeliveryOptions, ServerOptions, TaskOptions, UploadTuningOptions } from './types';
+import { ConnectionDefaults, DeliveryOptions, ServerOptions, TaskOptions, UploadTuningOptions } from './types';
+import { connectClient, explainConnectionError, prepareConnection, PreparedConnection } from './connection';
 import createTunnel from './tunnel';
 import { Server as NetServer } from 'net';
 import net from 'net';
@@ -183,8 +184,6 @@ export class Delivery {
    * @param serverOptions
    */
   async createSshConnection(serverOptions: ServerOptions): Promise<Client> {
-    process.stdout.write('• Prepare SSH connection... ');
-
     const serversChain: ServerOptions[] = (() => {
       const result: ServerOptions[] = [];
       const addServerToChain = (server: ServerOptions) => {
@@ -201,87 +200,84 @@ export class Delivery {
       return result;
     })().reverse();
 
+    const defaults: ConnectionDefaults = {
+      agent: this.options.agent,
+      allowPlainPassword: this.options.allowPlainPassword,
+      hostKeyCheck: this.options.hostKeyCheck,
+    };
+    const warnings: string[] = [];
+    const flushWarnings = () => {
+      warnings.splice(0).forEach((warning) => console.warn(`\x1b[33m  ⚠ ${warning}\x1b[0m`));
+    };
+    const preparedChain = serversChain.map((server) =>
+      prepareConnection(server, defaults, (warning) => warnings.push(warning)),
+    );
+    flushWarnings();
+
+    process.stdout.write('• Prepare SSH connection... ');
+
     const dstConnectionTarget = {
-      host: serverOptions.host,
-      port: serverOptions.port,
+      host: serverOptions.host as string,
+      port: serverOptions.port as number,
+    };
+
+    // Первая ошибка в цепочке туннелей - настоящая причина, остальные её следствия
+    let tunnelFailure: { error: Error; prepared: PreparedConnection } | null = null;
+    const tunnelsChain: NetServer[] = [];
+    const closeTunnels = () => {
+      tunnelsChain.forEach((tunnel) => tunnel.close());
     };
 
     // Если в цепочке несколько серверов - то нужно создавать тунели
-    if (serversChain.length > 1) {
-      const tunnelsChain: NetServer[] = [];
-      for (let i = 0; i <= serversChain.length - 2; i++) {
-        const gateServer = serversChain[i];
-        const targetServer = serversChain[i + 1];
-        const prevTunnelAddress = i > 0 ? (tunnelsChain[i - 1].address() as net.AddressInfo) : null;
-        const gateHost = prevTunnelAddress?.address || gateServer.host;
-        const gatePort = prevTunnelAddress?.port || gateServer.port;
-        const { name, via, ...sshConnectOptions } = gateServer;
-        void name;
-        void via;
+    for (let i = 0; i <= serversChain.length - 2; i++) {
+      const gateServer = serversChain[i];
+      const targetServer = serversChain[i + 1];
+      const prevTunnelAddress = i > 0 ? (tunnelsChain[i - 1].address() as net.AddressInfo) : null;
 
-        const tunnel = await createTunnel({
-          ...sshConnectOptions,
-          host: gateHost,
-          port: gatePort,
-          dstHost: targetServer.host,
-          dstPort: targetServer.port,
-          localHost: '127.0.0.1',
-          localPort: 0,
-        });
-        tunnelsChain.push(tunnel);
-      }
+      const tunnel = await createTunnel(
+        {
+          prepared: preparedChain[i],
+          host: prevTunnelAddress?.address || (gateServer.host as string),
+          port: prevTunnelAddress?.port || (gateServer.port as number),
+          dstHost: targetServer.host as string,
+          dstPort: targetServer.port as number,
+        },
+        (error) => {
+          tunnelFailure ||= { error, prepared: preparedChain[i] };
+        },
+      );
+      tunnelsChain.push(tunnel);
+    }
 
+    if (tunnelsChain.length) {
       const lastTunnelAddress = tunnelsChain[tunnelsChain.length - 1].address() as net.AddressInfo;
       dstConnectionTarget.host = lastTunnelAddress.address;
       dstConnectionTarget.port = lastTunnelAddress.port;
     }
 
     const sshConnection = new Client();
+    const dstPrepared = preparedChain[preparedChain.length - 1];
 
-    await new Promise<void>((resolve, reject) => {
-      sshConnection
-        .on('ready', () => resolve())
-        .on('error', reject);
-      const connectionOptions: any = {
-        ...serverOptions,
-        ...dstConnectionTarget,
-        hostVerifier: () => true,
+    try {
+      await new Promise<void>((resolve, reject) => {
+        // Постоянный обработчик: ssh2 может выдать несколько ошибок подряд (агент, затем аутентификация)
+        sshConnection.once('ready', () => resolve()).on('error', reject);
+        connectClient(sshConnection, dstPrepared, dstConnectionTarget);
+      });
+    } catch (error) {
+      process.stdout.write('FAIL\n');
+      flushWarnings();
+      sshConnection.end();
+      closeTunnels();
+      const failure = (tunnelFailure as { error: Error; prepared: PreparedConnection } | null) || {
+        error: error as Error,
+        prepared: dstPrepared,
       };
-      delete connectionOptions.name;
-      delete connectionOptions.via;
-      delete connectionOptions.socksProxyHost;
-      delete connectionOptions.socksProxyPort;
-      delete connectionOptions.socksProxyUsername;
-      delete connectionOptions.socksProxyPassword;
-      if (serverOptions.socksProxyHost && serverOptions.socksProxyPort) {
-        const { SocksClient } = require('socks');
-        const socksOptions = {
-          proxy: {
-            host: serverOptions.socksProxyHost,
-            port: serverOptions.socksProxyPort,
-            type: 5,
-            userId: serverOptions.socksProxyUsername,
-            password: serverOptions.socksProxyPassword,
-          },
-          command: 'connect',
-          destination: {
-            host: dstConnectionTarget.host,
-            port: dstConnectionTarget.port,
-          },
-          timeout: 10000,
-        };
-        SocksClient.createConnection(socksOptions)
-          .then((info: any) => {
-            connectionOptions.sock = info.socket;
-            sshConnection.connect(connectionOptions);
-          })
-          .catch(reject);
-      } else {
-        sshConnection.connect(connectionOptions);
-      }
-    });
+      throw await explainConnectionError(failure.error, failure.prepared);
+    }
 
     process.stdout.write('DONE\n');
+    flushWarnings();
 
     return sshConnection;
   }
@@ -311,7 +307,7 @@ export class Delivery {
             return reject(err);
           }
           return resolve(archivePath);
-        }
+        },
       );
     });
 
@@ -451,7 +447,7 @@ export class Delivery {
 umask 0000 && \
 mkdir -p ${archivePath}_extr
 tar zxf ${archivePath} -C ${archivePath}_extr && \
-cp -r ${archivePath}_extr/* ${dstPath} && \
+cp -r ${archivePath}_extr/. ${dstPath} && \
 rm ${archivePath}* -rf &&
 echo ${dstPath} && \
 ls -alh ${dstPath} `,
@@ -469,7 +465,7 @@ ls -alh ${dstPath} `,
             .stderr.on('data', (data: string) => {
               process.stderr.write(data);
             });
-        }
+        },
       );
     });
   }

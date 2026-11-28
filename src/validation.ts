@@ -1,9 +1,67 @@
 import { DeliveryOptions } from './types';
 import revalidator from 'revalidator';
 
+const isAgentValue = (value: unknown) => value === undefined || value === false || typeof value === 'string';
+const isHostKeyCheck = (value: unknown) => value === undefined || value === 'warn' || value === 'strict';
+const FINGERPRINT_REGEX = /^SHA256:[A-Za-z0-9+/]{43}=?$/;
+
+// revalidator не применяет `items` к объектам, поэтому настройки серверов проверяем вручную
+type ValidationError = { property: string; message: string; actual?: unknown };
+
+const validateServersAuthOptions = (config: DeliveryOptions): ValidationError[] => {
+  const errors: ValidationError[] = [];
+  const push = (property: string, actual: unknown, message: string) => {
+    errors.push({ property, actual, message });
+  };
+
+  Object.entries(config.servers || {}).forEach(([name, server]) => {
+    if (!server || typeof server !== 'object') {
+      return;
+    }
+    if (!isAgentValue(server.agent)) {
+      push(`servers.${name}.agent`, server.agent, 'must be a path to SSH agent socket/pipe or false');
+    }
+    if (!isHostKeyCheck(server.hostKeyCheck)) {
+      push(`servers.${name}.hostKeyCheck`, server.hostKeyCheck, "must be 'warn' or 'strict'");
+    }
+    if (server.allowPlainPassword !== undefined && typeof server.allowPlainPassword !== 'boolean') {
+      push(`servers.${name}.allowPlainPassword`, server.allowPlainPassword, 'must be boolean');
+    }
+    if (
+      server.hostFingerprint !== undefined &&
+      (typeof server.hostFingerprint !== 'string' || !FINGERPRINT_REGEX.test(server.hostFingerprint.trim()))
+    ) {
+      push(
+        `servers.${name}.hostFingerprint`,
+        server.hostFingerprint,
+        'must be SHA256 fingerprint as printed by ssh-keygen -lf, e.g. SHA256:abc...',
+      );
+    }
+  });
+
+  return errors;
+};
+
 export const validateConfig = (config: DeliveryOptions) => {
-  return revalidator.validate(config, {
+  const result = revalidator.validate(config, {
     properties: {
+      agent: {
+        description: 'SSH agent socket/pipe path for all servers, or false to disable',
+        type: ['string', 'boolean'],
+        required: false,
+        conform: isAgentValue,
+      },
+      allowPlainPassword: {
+        description: 'Do not warn about passwords stored in config',
+        type: 'boolean',
+        required: false,
+      },
+      hostKeyCheck: {
+        description: 'Host key check mode for servers without hostFingerprint',
+        type: 'string',
+        required: false,
+        enum: ['warn', 'strict'],
+      },
       uploadTuning: {
         description: 'Global SFTP upload stream tuning',
         type: 'object',
@@ -138,4 +196,10 @@ export const validateConfig = (config: DeliveryOptions) => {
       },
     },
   });
+
+  const serverErrors = validateServersAuthOptions(config);
+  return {
+    valid: result.valid && serverErrors.length === 0,
+    errors: [...(result.errors as ValidationError[]), ...serverErrors],
+  };
 };

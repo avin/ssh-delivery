@@ -1,0 +1,269 @@
+import { createHash } from 'crypto';
+import { Socket } from 'net';
+import { Client, ConnectConfig, createAgent } from 'ssh2';
+import { SocksClient } from 'socks';
+import { ConnectionDefaults, HostKeyCheckMode, ServerOptions } from './types';
+
+export const DEFAULT_WINDOWS_AGENT_PIPE = '\\\\.\\pipe\\openssh-ssh-agent';
+
+// Поля конфига ssh-delivery, которые не должны попадать в ssh2
+const DELIVERY_ONLY_KEYS = [
+  'name',
+  'alias',
+  'via',
+  'socksProxyHost',
+  'socksProxyPort',
+  'socksProxyUsername',
+  'socksProxyPassword',
+  'agent',
+  'hostFingerprint',
+  'hostKeyCheck',
+  'allowPlainPassword',
+] as const;
+
+const PLAIN_SECRET_KEYS = ['password', 'passphrase', 'socksProxyPassword'] as const;
+
+type SocksSettings = {
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+};
+
+export type PreparedConnection = {
+  server: ServerOptions;
+  connectConfig: ConnectConfig;
+  agentPath?: string;
+  socks?: SocksSettings;
+  // Ошибка проверки ключа хоста, если подключение было отклонено из-за неё
+  getHostKeyError: () => Error | undefined;
+};
+
+export const describeServer = (server: ServerOptions) =>
+  `"${server.name}" (${server.username ?? '?'}@${String(server.host)}:${server.port ?? 22})`;
+
+/**
+ * SHA256-отпечаток ключа хоста в формате `ssh-keygen -lf`
+ */
+export const fingerprintOf = (hostKey: Buffer) =>
+  `SHA256:${createHash('sha256').update(hostKey).digest('base64').replace(/=+$/, '')}`;
+
+const normalizeFingerprint = (fingerprint: string) => fingerprint.trim().replace(/=+$/, '');
+
+/**
+ * Какой агент использовать для сервера.
+ * Явная настройка (у сервера, затем глобальная) важнее всего; `false` отключает агент.
+ * Без явной настройки агент подключается автоматически, только если у сервера нет пароля и ключа.
+ */
+export const resolveAgent = (
+  server: ServerOptions,
+  defaults: ConnectionDefaults,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined => {
+  const explicit = server.agent !== undefined ? server.agent : defaults.agent;
+  if (explicit === false) {
+    return undefined;
+  }
+  if (typeof explicit === 'string' && explicit.length) {
+    return explicit;
+  }
+  if (server.password !== undefined || server.privateKey !== undefined) {
+    return undefined;
+  }
+  if (env.SSH_AUTH_SOCK) {
+    return env.SSH_AUTH_SOCK;
+  }
+  if (platform === 'win32') {
+    return DEFAULT_WINDOWS_AGENT_PIPE;
+  }
+  return undefined;
+};
+
+/**
+ * Предупреждения о секретах, записанных в конфиге
+ */
+export const plainSecretWarnings = (server: ServerOptions, defaults: ConnectionDefaults): string[] => {
+  const allowPlainPassword = server.allowPlainPassword ?? defaults.allowPlainPassword ?? false;
+  if (allowPlainPassword) {
+    return [];
+  }
+  return PLAIN_SECRET_KEYS.filter((key) => typeof server[key] === 'string' && (server[key] as string).length).map(
+    (key) =>
+      `server "${server.name}": ${key} is stored in config. Consider SSH agent authentication ` +
+      `(set allowPlainPassword: true to silence this warning)`,
+  );
+};
+
+/**
+ * Собрать параметры подключения ssh2 для сервера
+ */
+export const prepareConnection = (
+  server: ServerOptions,
+  defaults: ConnectionDefaults,
+  onWarning: (message: string) => void,
+): PreparedConnection => {
+  plainSecretWarnings(server, defaults).forEach(onWarning);
+
+  const connectConfig: Record<string, unknown> = { ...server };
+  DELIVERY_ONLY_KEYS.forEach((key) => {
+    delete connectConfig[key];
+  });
+
+  const agentPath = resolveAgent(server, defaults);
+  if (agentPath) {
+    connectConfig.agent = agentPath;
+  }
+
+  const hostKeyCheck: HostKeyCheckMode = server.hostKeyCheck ?? defaults.hostKeyCheck ?? 'warn';
+  const expectedFingerprint = server.hostFingerprint ? normalizeFingerprint(server.hostFingerprint) : undefined;
+  let hostKeyError: Error | undefined;
+
+  connectConfig.hostVerifier = (hostKey: Buffer) => {
+    const actual = fingerprintOf(hostKey);
+    if (expectedFingerprint) {
+      if (actual === expectedFingerprint) {
+        return true;
+      }
+      hostKeyError = new Error(
+        `Host key mismatch for server ${describeServer(server)}: expected ${expectedFingerprint}, got ${actual}. ` +
+          `Someone may be impersonating the server. If the server key was changed intentionally, update hostFingerprint.`,
+      );
+      return false;
+    }
+    if (hostKeyCheck === 'strict') {
+      hostKeyError = new Error(
+        `Host key of server ${describeServer(server)} is not verified (hostKeyCheck: 'strict'). ` +
+          `Its fingerprint is ${actual}; add hostFingerprint: '${actual}' to the server config if it is correct.`,
+      );
+      return false;
+    }
+    onWarning(`server "${server.name}": host key is not verified. Add hostFingerprint: '${actual}' to its config`);
+    return true;
+  };
+
+  const socks =
+    server.socksProxyHost && server.socksProxyPort
+      ? {
+          host: server.socksProxyHost,
+          port: server.socksProxyPort,
+          username: server.socksProxyUsername,
+          password: server.socksProxyPassword,
+        }
+      : undefined;
+
+  return {
+    server,
+    connectConfig: connectConfig as ConnectConfig,
+    agentPath,
+    socks,
+    getHostKeyError: () => hostKeyError,
+  };
+};
+
+/**
+ * Подключить ssh2-клиент к цели (при необходимости через SOCKS5-прокси).
+ * Ошибки подключения приходят в событие `error` клиента.
+ */
+export const connectClient = (client: Client, prepared: PreparedConnection, target: { host: string; port: number }) => {
+  const config = { ...prepared.connectConfig, host: target.host, port: target.port };
+
+  const connect = (sock?: Socket) => {
+    try {
+      client.connect(sock ? { ...config, sock } : config);
+    } catch (error) {
+      client.emit('error', error);
+    }
+  };
+
+  if (!prepared.socks) {
+    connect();
+    return;
+  }
+
+  SocksClient.createConnection({
+    proxy: {
+      host: prepared.socks.host,
+      port: prepared.socks.port,
+      type: 5,
+      userId: prepared.socks.username,
+      password: prepared.socks.password,
+    },
+    command: 'connect',
+    destination: target,
+    timeout: 10000,
+  })
+    .then((info) => connect(info.socket))
+    .catch((error: Error) => client.emit('error', error));
+};
+
+type AgentState = { reachable: false; error: string } | { reachable: true; keys: number };
+
+const probeAgent = (agentPath: string): Promise<AgentState> =>
+  new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ reachable: false, error: 'timeout' }), 5000);
+    try {
+      createAgent(agentPath).getIdentities((err, keys) => {
+        clearTimeout(timer);
+        if (err) {
+          resolve({ reachable: false, error: err.message });
+        } else {
+          resolve({ reachable: true, keys: keys?.length ?? 0 });
+        }
+      });
+    } catch (error) {
+      clearTimeout(timer);
+      resolve({ reachable: false, error: (error as Error).message });
+    }
+  });
+
+/**
+ * Превратить ошибку подключения в понятное сообщение с подсказкой
+ */
+export const explainConnectionError = async (error: Error, prepared: PreparedConnection): Promise<Error> => {
+  const hostKeyError = prepared.getHostKeyError();
+  if (hostKeyError) {
+    return hostKeyError;
+  }
+
+  const { server, agentPath } = prepared;
+  const where = `server ${describeServer(server)}`;
+
+  // 'agent' - ssh2 не смог связаться с агентом, это тоже проблема аутентификации
+  const level = (error as Error & { level?: string }).level;
+  if (level !== 'client-authentication' && level !== 'agent') {
+    return new Error(`Connection to ${where} failed: ${error.message}`);
+  }
+
+  const hints: string[] = [];
+  if (server.password !== undefined) {
+    hints.push('password was rejected or password login is disabled on the server');
+  }
+  if (server.privateKey !== undefined) {
+    hints.push('the server rejected privateKey (wrong key, passphrase or missing authorized_keys entry)');
+  }
+  if (agentPath) {
+    const agent = await probeAgent(agentPath);
+    if (!agent.reachable) {
+      hints.push(
+        `SSH agent is not available at ${agentPath} (${agent.error}). ` +
+          `Start the SSH agent of your password manager (Bitwarden, 1Password) or the OpenSSH ssh-agent service`,
+      );
+    } else if (agent.keys === 0) {
+      hints.push(`SSH agent at ${agentPath} has no keys. Add a key to it (ssh-add or your password manager)`);
+    } else {
+      hints.push(
+        `the server rejected all ${agent.keys} key(s) from SSH agent. ` +
+          `Make sure your public key is in ~/.ssh/authorized_keys of user "${String(server.username)}" on this server`,
+      );
+    }
+  } else if (server.password === undefined && server.privateKey === undefined) {
+    hints.push(
+      process.platform === 'win32' || process.env.SSH_AUTH_SOCK
+        ? 'SSH agent is disabled for this server and no password or privateKey is set'
+        : 'no authentication method: SSH_AUTH_SOCK is not set and no password or privateKey is configured',
+    );
+  }
+
+  return new Error([`Authentication failed on ${where}`, ...hints].join('\n    '));
+};
