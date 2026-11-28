@@ -3,6 +3,7 @@ import * as assert from 'node:assert/strict';
 import { createHash } from 'crypto';
 import {
   connectClient,
+  DEFAULT_KEEPALIVE_INTERVAL,
   DEFAULT_WINDOWS_AGENT_PIPE,
   explainConnectionError,
   fingerprintOf,
@@ -86,6 +87,16 @@ test('prepareConnection strips delivery-only options and config sock', () => {
   ].forEach((key) => assert.ok(!(key in config), `${key} must not be passed to ssh2`));
   assert.equal(config.readyTimeout, 1234);
   assert.deepEqual(prepared.socks, { host: '127.0.0.1', port: 1080, username: undefined, password: undefined });
+});
+
+test('prepareConnection enables keepalive unless keepaliveInterval is set in the config', () => {
+  const interval = (options: Partial<ServerOptions>) =>
+    (prepareConnection(server(options), {}, () => undefined).connectConfig as Record<string, unknown>)
+      .keepaliveInterval;
+  assert.equal(interval({}), DEFAULT_KEEPALIVE_INTERVAL);
+  assert.equal(interval({ keepaliveInterval: null as unknown as number }), DEFAULT_KEEPALIVE_INTERVAL);
+  assert.equal(interval({ keepaliveInterval: 5000 }), 5000);
+  assert.equal(interval({ keepaliveInterval: 0 }), 0, '0 disables keepalive, as in ssh2');
 });
 
 test('hostVerifier: mismatch and strict mode reject, warn mode warns', () => {

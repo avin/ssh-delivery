@@ -5,7 +5,14 @@ import * as os from 'os';
 import * as path from 'path';
 import { spawnSync } from 'child_process';
 import * as tar from 'tar';
-import { buildUnpackCommand, Delivery, quoteRemotePath, resolveServersChain, resolveUmask } from '../src/delivery';
+import {
+  buildUnpackCommand,
+  buildUnpackScript,
+  Delivery,
+  quoteRemotePath,
+  resolveServersChain,
+  resolveUmask,
+} from '../src/delivery';
 import { DeliveryOptions, ServerOptions, TaskOptions } from '../src/types';
 import { makeRandomFileName, shellQuote } from '../src/utils/string';
 import { randomBytes } from 'crypto';
@@ -119,6 +126,43 @@ describe('shell quoting', { skip: !posix && 'no POSIX shell' }, () => {
     const command = buildUnpackCommand({ archivePath: '/tmp/a.tgz', dstPath: '/x' });
     assert.match(command, /umask 077 && mkdir -- '\\''\/tmp\/a\.tgz_extr'\\'' && umask 0000 &&/);
   });
+
+  test('the unpack work dir can be named independently of the archive', () => {
+    const script = buildUnpackScript({ archivePath: '/tmp/a.tgz', dstPath: '/x', workDir: '/tmp/w' });
+    assert.match(script, /umask 077 && mkdir -- '\/tmp\/w' && /);
+    assert.match(script, /tar zxf '\/tmp\/a\.tgz' -C '\/tmp\/w\/files'/);
+    assert.ok(!script.includes('_extr'));
+  });
+
+  test('the unpack script runs from stdin with sh -s', async () => {
+    const home = makeTmpDir();
+    const src = makeTmpDir();
+    const remoteTmp = localTmpForRemote();
+    const archiveName = `${makeRandomFileName('ssh-delivery-test')}.tgz`;
+    const workName = makeRandomFileName('ssh-delivery-test');
+    const leftovers = () =>
+      fs.readdirSync(remoteTmp).filter((name) => name.startsWith(archiveName) || name.startsWith(workName));
+    try {
+      fs.writeFileSync(path.join(src, "it's.txt"), 'q');
+      await tar.c({ gzip: true, file: path.join(remoteTmp, archiveName), cwd: src, portable: true }, ["it's.txt"]);
+      const script = buildUnpackScript({
+        archivePath: `/tmp/${archiveName}`,
+        workDir: `/tmp/${workName}`,
+        dstPath: "~/it's here",
+      });
+      const result = spawnSync('sh', ['-s'], {
+        input: `${script}\n`,
+        encoding: 'utf8',
+        env: { ...process.env, HOME: home.replace(/\\/g, '/') },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(fs.readFileSync(path.join(home, "it's here", "it's.txt"), 'utf8'), 'q');
+      assert.deepEqual(leftovers(), []);
+    } finally {
+      [home, src].forEach((dir) => fs.rmSync(dir, { recursive: true, force: true }));
+      leftovers().forEach((name) => fs.rmSync(path.join(remoteTmp, name), { recursive: true, force: true }));
+    }
+  });
 });
 
 describe('resolveUmask', () => {
@@ -152,6 +196,15 @@ describe('Delivery', () => {
 
   test('unknown task lists available tasks', async () => {
     await assert.rejects(new Delivery(baseOptions()).run('nope'), /Unknown task "nope". Available tasks: deploy/);
+  });
+
+  test('names of Object.prototype members are not tasks or servers', async () => {
+    await assert.rejects(new Delivery(baseOptions()).run('constructor'), /Unknown task "constructor"/);
+    const dstToString = baseOptions({ dst: { server: 'toString', path: '/x' } });
+    await assert.rejects(new Delivery(dstToString).run('deploy'), /Unknown dst server "toString"/);
+    const viaConstructor = baseOptions();
+    viaConstructor.servers.web.via = 'constructor';
+    await assert.rejects(new Delivery(viaConstructor).run('deploy'), /via server "constructor" .* not found/);
   });
 
   test('via loop is reported before running before-commands', async () => {
@@ -523,10 +576,43 @@ describe('end-to-end through an SSH gate', { skip: !posix && 'no POSIX shell wit
         web: { ...options.servers.web, port: sftpOnlyServer.port, hostFingerprint: sftpOnlyServer.fingerprint },
       };
       delete options.servers.web.via;
+      const remoteBefore = listArchives(remoteTmp);
       await assert.rejects(new Delivery(options).run('deploy'), /restricted to SFTP/);
+      assert.deepEqual(listArchives(remoteTmp), remoteBefore, 'the archive the script never saw is removed over SFTP');
     } finally {
       await sftpOnlyServer.close();
     }
+  });
+
+  test('the unpack script is passed on stdin, the command has nothing for the login shell to parse', async () => {
+    const options = makeOptions({ srcPath: makeSource(), dstPath: path.join(workDir, "dst-stdin it's") });
+    const execBefore = sshServer.execCommands.length;
+    await new Delivery(options).run('deploy');
+    assert.deepEqual(sshServer.execCommands.slice(execBefore), ['sh -s']);
+  });
+
+  test('a failure to delete the local archive is a warning, and the connection is still closed', async () => {
+    const dst = path.join(workDir, 'dst-cleanup-fail');
+    const delivery = new Delivery(makeOptions({ srcPath: makeSource(), dstPath: dst }));
+    const internals = delivery as unknown as { removeArchiveFileIfExists: (p: string) => Promise<void> };
+    const remove = internals.removeArchiveFileIfExists.bind(delivery);
+    let archive = '';
+    internals.removeArchiveFileIfExists = (p) => {
+      archive = p;
+      return Promise.reject(new Error('EBUSY: resource busy or locked'));
+    };
+    const warn = console.warn;
+    const warnings: string[] = [];
+    console.warn = (message: string) => warnings.push(message);
+    try {
+      await delivery.run('deploy');
+    } finally {
+      console.warn = warn;
+      await remove(archive);
+    }
+    assert.ok(fs.existsSync(path.join(dst, 'index.html')));
+    assert.ok(warnings.some((w) => w.includes('Could not delete the temporary archive: EBUSY')));
+    assert.equal((delivery as unknown as { activeConnection: unknown }).activeConnection, null);
   });
 
   test('host key mismatch on the gate is reported', async () => {

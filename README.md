@@ -145,9 +145,13 @@ overrides the top-level one.
 | `socksProxyPassword` | string                 | —                 | SOCKS5 proxy password.                                                                                                |
 
 Other options of the [ssh2 `connect` method](https://github.com/mscdex/ssh2#client-methods) are passed to it as is,
-for example `readyTimeout` (connection timeout in milliseconds, default `20000`), `keepaliveInterval`,
-`keepaliveCountMax`, `algorithms`, `tryKeyboard`. The program sets `hostVerifier` and `sock` itself, so values of these
-options (and `hostHash`) from the config are ignored.
+for example `readyTimeout` (connection timeout in milliseconds, default `20000`), `keepaliveCountMax`, `algorithms`,
+`tryKeyboard`. The program sets `hostVerifier` and `sock` itself, so values of these options (and `hostHash`) from the
+config are ignored.
+
+`keepaliveInterval` defaults to `15000` (unlike ssh2, where keepalive is off): a connection that silently drops, for
+example when a VPN reconnects, fails the task in about a minute instead of hanging it. Set `keepaliveInterval: 0` to
+turn keepalive off.
 
 ### Task options
 
@@ -353,7 +357,8 @@ error. For servers after the first one, the connection already goes through the 
    from the server.
 5. On the server, with the `dst.umask` umask, the archive is unpacked into a temporary directory, its contents are
    copied into `dst.path`, and the contents of `dst.path` are listed. The temporary files on the server are deleted
-   whether the step succeeds or fails. If any command of this step fails, the task fails.
+   whether the step succeeds or fails; if the server does not run the unpack command at all, the archive is deleted
+   over SFTP. If any command of this step fails, the task fails.
 6. The local archive is deleted, the connection is closed.
 7. Commands from `after.run` run locally.
 
@@ -365,9 +370,9 @@ The temporary archives (local and on the server) and the temporary directory the
 accessible only to their owner, whatever `dst.umask` is: other users of the server can neither read the files while
 they are in `/tmp` nor add their own files to the upload.
 
-The destination server must support SFTP and have `/bin/sh` with `mkdir`, `tar`, `cp` and `rm` (the commands run
-through `sh -c`, so the login shell of the user does not matter), and the user must be able to write to `/tmp` and
-`dst.path`.
+The destination server must support SFTP and have `sh` with `mkdir`, `tar`, `cp` and `rm`, and the user must be able
+to write to `/tmp` and `dst.path`. The program runs the command `sh -s` and passes the unpack script to its input, so
+the login shell of the user (bash, zsh, fish, csh) does not matter.
 
 ## File permissions
 

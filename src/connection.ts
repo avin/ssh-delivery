@@ -6,6 +6,9 @@ import { SocksClient } from 'socks';
 import { ConnectionDefaults, HostKeyCheckMode, ServerOptions } from './types';
 
 export const DEFAULT_WINDOWS_AGENT_PIPE = '\\\\.\\pipe\\openssh-ssh-agent';
+// Интервал keepalive, если в конфиге сервера не задан keepaliveInterval. С keepaliveCountMax ssh2 по умолчанию (3)
+// мёртвое соединение обнаруживается примерно за минуту
+export const DEFAULT_KEEPALIVE_INTERVAL = 15000;
 
 // Поля конфига ssh-delivery, которые не должны попадать в ssh2
 const DELIVERY_ONLY_KEYS = [
@@ -127,6 +130,11 @@ export const prepareConnection = (
   const agentPath = resolveAgent(server, defaults);
   if (agentPath) {
     connectConfig.agent = agentPath;
+  }
+  // Без keepalive оборвавшееся без RST соединение (сон ноутбука, VPN) подвешивает доставку навсегда:
+  // ожидание конца распаковки не отправляет данных, и TCP обрыв не замечает
+  if (!isSet(connectConfig.keepaliveInterval)) {
+    connectConfig.keepaliveInterval = DEFAULT_KEEPALIVE_INTERVAL;
   }
 
   const hostKeyCheck: HostKeyCheckMode = server.hostKeyCheck ?? defaults.hostKeyCheck ?? 'warn';

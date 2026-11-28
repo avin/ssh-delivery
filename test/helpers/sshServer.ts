@@ -47,7 +47,7 @@ export const startSshServer = async (
   }: {
     // Сбой записи по SFTP после стольких байтов (имитация нехватки места)
     failWriteAfterBytes?: number;
-    // Вместо команды exec ждёт конца stdin и завершается с кодом 0 без вывода, как ForceCommand internal-sftp
+    // Вместо команды exec читает stdin как пакеты SFTP и завершается без вывода, как ForceCommand internal-sftp
     sftpOnly?: boolean;
   } = {},
 ): Promise<TestSshServer> => {
@@ -96,14 +96,22 @@ export const startSshServer = async (
           execCommands.push(info.command);
           const channel = accept();
           if (sftpOnly) {
-            channel.on('end', () => {
-              channel.exit(0);
-              channel.end();
-            });
-            channel.resume();
+            // Как sftp-server: первые байты ввода - длина пакета; у текста она огромная, и сервер завершается с кодом 11
+            let finished = false;
+            const finish = (code: number) => {
+              if (!finished) {
+                finished = true;
+                channel.exit(code);
+                channel.end();
+              }
+            };
+            channel.on('data', () => finish(11));
+            channel.on('end', () => finish(0));
             return;
           }
           const proc = spawn('sh', ['-c', info.command]);
+          channel.pipe(proc.stdin);
+          proc.stdin.on('error', () => undefined);
           proc.stdout.pipe(channel, { end: false });
           proc.stderr.pipe(channel.stderr, { end: false });
           proc.on('close', (code) => {

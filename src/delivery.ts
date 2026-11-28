@@ -77,19 +77,24 @@ export const quoteRemotePath = (remotePath: string) => {
   return shellQuote(remotePath);
 };
 
-/**
- * Скрипт распаковки архива на сервере. Выполняется через `sh -c`, поэтому не зависит от login shell пользователя.
- * Временные файлы удаляются при любом исходе (в том числе при обрыве соединения), код выхода - первой упавшей команды.
- */
-export const buildUnpackCommand = ({
-  archivePath,
-  dstPath,
-  umask = DEFAULT_UMASK,
-}: {
+export type UnpackScriptOptions = {
   archivePath: string;
   dstPath: string;
   umask?: string;
-}) => {
+  // Временный каталог распаковки. По умолчанию рядом с архивом: `<archivePath>_extr`
+  workDir?: string;
+};
+
+/**
+ * Скрипт распаковки архива на сервере для POSIX sh: одна строка, временные файлы удаляются при любом исходе
+ * (в том числе при обрыве соединения), код выхода - первой упавшей команды
+ */
+export const buildUnpackScript = ({
+  archivePath,
+  dstPath,
+  umask = DEFAULT_UMASK,
+  workDir = `${archivePath}_extr`,
+}: UnpackScriptOptions) => {
   // Значение попадает в скрипт без экранирования: проверяем и при вызове из библиотеки, минуя валидацию конфига
   if (!UMASK_REGEX.test(umask)) {
     throw new Error(`Invalid umask "${umask}": must be an octal string, e.g. '0000' or '022'`);
@@ -98,9 +103,8 @@ export const buildUnpackCommand = ({
   const dst = quoteRemotePath(dstPath);
   // Закрытый каталог в общем /tmp: при umask 0000 распакованные файлы доступны на запись всем,
   // и без него другой пользователь сервера мог бы подложить файл, который скопируется в dst.path
-  const workDir = `${archivePath}_extr`;
   const extractDir = `${workDir}/files`;
-  const script = [
+  return [
     `trap ${q(`rm -rf ${q(archivePath)} ${q(workDir)}`)} EXIT`,
     // По сигналу (обрыв соединения, kill) shell завершается через exit, чтобы сработала очистка
     `trap 'exit 129' HUP`,
@@ -119,8 +123,21 @@ export const buildUnpackCommand = ({
     `printf '%s\\n' ${dst}`,
     `ls -alh -- ${dst}`,
   ].join(' && ');
-  return `sh -c ${q(script)}`;
 };
+
+/**
+ * Скрипт распаковки как одна команда `sh -c '...'`. Строку команды сначала разбирает login shell пользователя:
+ * для fish или csh кавычки скрипта значат другое, поэтому сама доставка передаёт скрипт через stdin
+ * (команда `sh -s`, см. UNPACK_COMMAND)
+ */
+export const buildUnpackCommand = (options: UnpackScriptOptions) => `sh -c ${shellQuote(buildUnpackScript(options))}`;
+
+// Команда без кавычек и спецсимволов одинаково понимается любым login shell; сам скрипт приходит через stdin
+export const UNPACK_COMMAND = 'sh -s';
+
+// Собственное свойство: имя вроде constructor или toString не должно находить методы Object.prototype
+const ownValue = <T>(record: Record<string, T>, key: string): T | undefined =>
+  Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
 
 /**
  * Цепочка серверов от первого шлюза до целевого
@@ -140,7 +157,7 @@ export const resolveServersChain = (target: ServerOptions, servers: Record<strin
     if (!server.via) {
       break;
     }
-    const viaServer = servers[server.via];
+    const viaServer = ownValue(servers, server.via);
     if (!viaServer) {
       throw new Error(`via server "${server.via}" for server "${server.name}" not found`);
     }
@@ -148,6 +165,33 @@ export const resolveServersChain = (target: ServerOptions, servers: Record<strin
   }
   return chain.reverse();
 };
+
+/**
+ * Удалить файл на сервере по SFTP, если получится. Не бросает ошибок и не ждёт дольше timeoutMs
+ */
+const removeRemoteFile = (sshConnection: Client, remotePath: string, timeoutMs = 10000) =>
+  new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs);
+    const finish = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    try {
+      sshConnection.sftp((err, sftp) => {
+        if (err) {
+          finish();
+          return;
+        }
+        sftp.on('error', finish);
+        sftp.unlink(remotePath, () => {
+          sftp.end();
+          finish();
+        });
+      });
+    } catch {
+      finish();
+    }
+  });
 
 // disconnect закрывает все подключения цепочки, в том числе ещё ждущее SOCKS-прокси (client.end() на нём ничего не делает)
 type ActiveConnection = { disconnect: () => void };
@@ -210,14 +254,18 @@ export class Delivery {
     }
   }
 
-  private async cleanupUploadArchive() {
+  /**
+   * Удалить временный архив. `forget: false` оставляет путь зарегистрированным: abort() может прийти, пока tar ещё
+   * не создал файл, и тогда его удалит завершение run()
+   */
+  private async cleanupUploadArchive({ forget = true } = {}) {
     const pathToCleanup = this.activeUploadArchivePath;
     if (!pathToCleanup) {
       return;
     }
 
     await this.removeArchiveFileIfExists(pathToCleanup);
-    if (this.activeUploadArchivePath === pathToCleanup) {
+    if (forget && this.activeUploadArchivePath === pathToCleanup) {
       this.activeUploadArchivePath = null;
     }
   }
@@ -231,7 +279,7 @@ export class Delivery {
       killProcessTree(this.activeChildProcess);
     }
     this.closeSshConnection();
-    await this.cleanupUploadArchive();
+    await this.cleanupUploadArchive({ forget: !this.running });
   }
 
   /**
@@ -260,13 +308,13 @@ export class Delivery {
   private async runTask(taskName: string) {
     this.aborted = false;
 
-    const taskOptions = this.options.tasks[taskName];
+    const taskOptions = ownValue(this.options.tasks, taskName);
     if (!taskOptions) {
       const tasks = Object.keys(this.options.tasks);
       throw new Error(`Unknown task "${taskName}". Available tasks: ${tasks.length ? tasks.join(', ') : 'none'}`);
     }
 
-    const dstServerOptions = this.options.servers[taskOptions.dst.server];
+    const dstServerOptions = ownValue(this.options.servers, taskOptions.dst.server);
     if (!dstServerOptions) {
       throw new Error(`Unknown dst server "${taskOptions.dst.server}" in task "${taskName}"`);
     }
@@ -299,15 +347,30 @@ export class Delivery {
         uploadTuning: this.options.uploadTuning,
       });
       this.throwIfAborted();
-      await this.unpackArchiveOnRemoteServer({
-        sshConnection: dstSshConnection,
-        archivePath: remoteArchivePath,
-        dstPath: taskOptions.dst.path,
-        umask: resolveUmask(taskOptions, dstServerOptions, this.options),
-      });
+      try {
+        await this.unpackArchiveOnRemoteServer({
+          sshConnection: dstSshConnection,
+          archivePath: remoteArchivePath,
+          dstPath: taskOptions.dst.path,
+          umask: resolveUmask(taskOptions, dstServerOptions, this.options),
+          // Отдельное случайное имя: имя архива видно в /tmp, и по нему каталог можно было бы занять заранее
+          workDir: path.posix.join(REMOTE_TMP_DIR, makeRandomFileName()),
+        });
+      } catch (error) {
+        // Если скрипт распаковки не запустился (например, учётная запись ограничена SFTP), его очистка не сработала
+        // и архив остался бы в /tmp сервера
+        if (!this.aborted) {
+          await removeRemoteFile(dstSshConnection, remoteArchivePath);
+        }
+        throw error;
+      }
     } finally {
-      await this.cleanupUploadArchive();
+      // Сначала соединение: ошибка удаления архива не должна оставить его открытым (процесс не завершился бы)
       this.closeSshConnection();
+      // Ошибка удаления не должна подменять ошибку доставки, а после успешной доставки - превращать её в сбой
+      await this.cleanupUploadArchive().catch((error: Error) => {
+        console.warn(`\x1b[33m  ⚠ Could not delete the temporary archive: ${error.message}\x1b[0m`);
+      });
     }
 
     this.throwIfAborted();
@@ -672,20 +735,13 @@ export class Delivery {
   /**
    * Распаковать загруженный архив в каталог назначения на сервере
    */
-  unpackArchiveOnRemoteServer({
-    sshConnection,
-    archivePath,
-    dstPath,
-    umask,
-  }: {
-    sshConnection: Client;
-    archivePath: string;
-    dstPath: string;
-    umask?: string;
-  }) {
+  unpackArchiveOnRemoteServer(options: { sshConnection: Client } & UnpackScriptOptions) {
+    const { sshConnection, ...scriptOptions } = options;
+    // Ошибка в umask видна до запуска команды на сервере
+    const script = buildUnpackScript(scriptOptions);
     process.stdout.write('• Unpack archive on server: \n');
     return new Promise<void>((resolve, reject) => {
-      sshConnection.exec(buildUnpackCommand({ archivePath, dstPath, umask }), (err, stream) => {
+      sshConnection.exec(UNPACK_COMMAND, (err, stream) => {
         if (err) {
           return reject(
             new Error(`Unpacking the archive on the server failed: could not run a command (${err.message})`),
@@ -694,6 +750,8 @@ export class Delivery {
         let exitCode: number | null | undefined;
         let exitSignal: string | undefined;
         let hasOutput = false;
+        let hasErrorOutput = false;
+        const SFTP_ONLY_HINT = 'the account may be restricted to SFTP only';
         stream
           .on('exit', (code: number | null, signal?: string) => {
             exitCode = code;
@@ -707,14 +765,19 @@ export class Delivery {
               resolve();
               return;
             }
-            const reason =
+            let reason =
               exitCode === 0
-                ? 'the server did not run the unpack command; the account may be restricted to SFTP only'
+                ? `the server did not run the unpack command; ${SFTP_ONLY_HINT}`
                 : exitCode === undefined
                 ? 'the server did not report the exit status'
                 : exitCode === null
                 ? `killed by ${String(exitSignal)}`
                 : `exit code ${exitCode}`;
+            // Упавшая команда скрипта пишет причину в stderr. Полная тишина - признак того, что скрипт не запускался:
+            // internal-sftp принимает скрипт из stdin за неверный пакет SFTP и завершается с ошибкой
+            if (typeof exitCode === 'number' && exitCode !== 0 && !hasOutput && !hasErrorOutput) {
+              reason += `, no output; ${SFTP_ONLY_HINT}`;
+            }
             reject(new Error(`Unpacking the archive on the server failed (${reason})`));
           })
           .on('data', (data: Buffer) => {
@@ -722,11 +785,12 @@ export class Delivery {
             process.stdout.write(data);
           })
           .stderr.on('data', (data: Buffer) => {
+            hasErrorOutput = true;
             process.stderr.write(data);
           });
-        // Скрипт не читает stdin. Закрываем его, чтобы команда, которая всё же его ждёт (например, internal-sftp
-        // вместо shell), завершилась, а не подвесила доставку
-        stream.end();
+        // Скрипт одной строкой в stdin, затем конец ввода: sh прочитает строку целиком до выполнения, а команда,
+        // которая ждёт конца stdin (internal-sftp вместо shell), завершится, а не подвесит доставку
+        stream.end(`${script}\n`);
       });
     });
   }
