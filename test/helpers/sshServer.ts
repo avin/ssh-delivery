@@ -35,7 +35,11 @@ export type TestSshServer = {
 /**
  * Минимальный SSH-сервер для тестов: пароль, SFTP (только запись файлов), exec через sh, проброс TCP
  */
-export const startSshServer = async (credentials: { username: string; password: string }): Promise<TestSshServer> => {
+export const startSshServer = async (
+  credentials: { username: string; password: string },
+  // Сбой записи по SFTP после стольких байтов (имитация нехватки места)
+  { failWriteAfterBytes }: { failWriteAfterBytes?: number } = {},
+): Promise<TestSshServer> => {
   const hostKey = utils.generateKeyPairSync('ed25519');
   const parsed = utils.parseKey(hostKey.public);
   if (parsed instanceof Error) {
@@ -118,11 +122,23 @@ export const startSshServer = async (credentials: { username: string; password: 
               sftp.status(reqId, STATUS_CODE.FAILURE);
               return;
             }
+            if (failWriteAfterBytes !== undefined && offset + data.length > failWriteAfterBytes) {
+              sftp.status(reqId, STATUS_CODE.FAILURE, 'No space left on device');
+              return;
+            }
             fs.writeSync(fd, data, 0, data.length, offset);
             sftp.status(reqId, STATUS_CODE.OK);
           });
           sftp.on('FSETSTAT', (reqId) => sftp.status(reqId, STATUS_CODE.OK));
           sftp.on('SETSTAT', (reqId) => sftp.status(reqId, STATUS_CODE.OK));
+          sftp.on('REMOVE', (reqId, filename) => {
+            try {
+              fs.unlinkSync(mapPath(filename));
+              sftp.status(reqId, STATUS_CODE.OK);
+            } catch {
+              sftp.status(reqId, STATUS_CODE.NO_SUCH_FILE);
+            }
+          });
           sftp.on('CLOSE', (reqId, handle) => {
             const fd = fromHandle(handle);
             if (fd !== undefined) {

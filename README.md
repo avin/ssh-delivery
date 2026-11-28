@@ -55,6 +55,8 @@ delivery <task> [-c <config file>]...
 | `<task>`         | Task name from the `tasks` section.                                                                                                                                        |
 | `-c`, `--config` | Path to a config file. Can be repeated: `-c servers.js -c tasks.js`. When set, the default config files in the current directory are not read. A missing file is an error. |
 
+Unknown options and more than one task name are errors.
+
 Exit codes: `0` — success, `1` — error, `130` — interrupted with Ctrl+C, `143` — terminated with SIGTERM. When
 interrupted, the program closes the SSH connection and deletes the local temporary archive.
 
@@ -117,24 +119,24 @@ overrides the top-level one.
 
 ### Server options
 
-| Option               | Type                   | Default           | Description                                                                                                          |
-| -------------------- | ---------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `host`               | string                 | —                 | **Required.** Host name or IP address.                                                                               |
-| `port`               | number                 | `22`              | SSH port.                                                                                                            |
-| `username`           | string                 | —                 | **Required** for the destination server. A gateway server without `username` uses the name of the local user.        |
-| `via`                | string                 | —                 | Name of the gateway server to connect through. See [Server chains](#server-chains).                                  |
-| `agent`              | string \| `false`      | top-level `agent` | SSH agent for this server. See [Choosing the SSH agent](#choosing-the-ssh-agent).                                    |
-| `password`           | string                 | —                 | Password.                                                                                                            |
-| `privateKey`         | string \| Buffer       | —                 | Private key **contents** (not a path), for example `fs.readFileSync('/home/me/.ssh/id_ed25519')`.                    |
-| `passphrase`         | string                 | —                 | Passphrase for an encrypted `privateKey`.                                                                            |
-| `hostFingerprint`    | string                 | —                 | Expected host key fingerprint, format `SHA256:<43 characters>`. See [Host key verification](#host-key-verification). |
-| `hostKeyCheck`       | `'warn'` \| `'strict'` | top-level value   | Overrides the top-level `hostKeyCheck` for this server.                                                              |
-| `allowPlainPassword` | boolean                | top-level value   | `true` disables warnings about `password`, `passphrase` and `socksProxyPassword` of this server.                     |
-| `umask`              | string                 | top-level `umask` | umask for files unpacked on this server. See [File permissions](#file-permissions).                                  |
-| `socksProxyHost`     | string                 | —                 | SOCKS5 proxy host. See [SOCKS5 proxy](#socks5-proxy).                                                                |
-| `socksProxyPort`     | number                 | —                 | SOCKS5 proxy port.                                                                                                   |
-| `socksProxyUsername` | string                 | —                 | SOCKS5 proxy user name, if the proxy requires authentication.                                                        |
-| `socksProxyPassword` | string                 | —                 | SOCKS5 proxy password.                                                                                               |
+| Option               | Type                   | Default           | Description                                                                                                           |
+| -------------------- | ---------------------- | ----------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `host`               | string                 | —                 | **Required.** Host name or IP address.                                                                                |
+| `port`               | number                 | `22`              | SSH port.                                                                                                             |
+| `username`           | string                 | —                 | **Required** for the destination server. A gateway server without `username` uses the name of the local user.         |
+| `via`                | string                 | —                 | Name of the gateway server to connect through. See [Server chains](#server-chains).                                   |
+| `agent`              | string \| `false`      | top-level `agent` | SSH agent for this server. See [Choosing the SSH agent](#choosing-the-ssh-agent).                                     |
+| `password`           | string                 | —                 | Password.                                                                                                             |
+| `privateKey`         | string \| Buffer       | —                 | Private key **contents** (not a path), for example `fs.readFileSync('/home/me/.ssh/id_ed25519')`. A path is an error. |
+| `passphrase`         | string                 | —                 | Passphrase for an encrypted `privateKey`.                                                                             |
+| `hostFingerprint`    | string                 | —                 | Expected host key fingerprint, format `SHA256:<43 characters>`. See [Host key verification](#host-key-verification).  |
+| `hostKeyCheck`       | `'warn'` \| `'strict'` | top-level value   | Overrides the top-level `hostKeyCheck` for this server.                                                               |
+| `allowPlainPassword` | boolean                | top-level value   | `true` disables warnings about `password`, `passphrase` and `socksProxyPassword` of this server.                      |
+| `umask`              | string                 | top-level `umask` | umask for files unpacked on this server. See [File permissions](#file-permissions).                                   |
+| `socksProxyHost`     | string                 | —                 | SOCKS5 proxy host. See [SOCKS5 proxy](#socks5-proxy).                                                                 |
+| `socksProxyPort`     | number                 | —                 | SOCKS5 proxy port.                                                                                                    |
+| `socksProxyUsername` | string                 | —                 | SOCKS5 proxy user name, if the proxy requires authentication.                                                         |
+| `socksProxyPassword` | string                 | —                 | SOCKS5 proxy password.                                                                                                |
 
 Other options of the [ssh2 `connect` method](https://github.com/mscdex/ssh2#client-methods) are passed to it as is,
 for example `readyTimeout` (connection timeout in milliseconds, default `20000`), `keepaliveInterval`,
@@ -147,7 +149,7 @@ options from the config are ignored.
 | ------------ | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | `src.path`   | string             | **Required.** Local directory whose contents are uploaded, or a single file. Relative paths are resolved from the current directory.     |
 | `dst.server` | string             | **Required.** Name of the destination server from `servers`.                                                                             |
-| `dst.path`   | string             | **Required.** Directory on the server. Created if it does not exist.                                                                     |
+| `dst.path`   | string             | **Required.** Directory on the server. Created if it does not exist. `~/` at the start means the home directory of the user.             |
 | `dst.umask`  | string             | umask for files unpacked by this task. Overrides `umask` of the server and the top-level one. See [File permissions](#file-permissions). |
 | `before.run` | string \| string[] | Local commands to run before the upload.                                                                                                 |
 | `after.run`  | string \| string[] | Local commands to run after the upload.                                                                                                  |
@@ -335,10 +337,11 @@ already goes through the gateways.
 ## How a task runs
 
 1. Commands from `before.run` run locally.
-2. The program connects to the destination server (through the chain, if `via` is set).
-3. The contents of `src.path` are packed into a temporary `.tgz` archive in the temporary directory of the OS. An
-   empty source directory is an error.
-4. The archive is uploaded over SFTP to `/tmp` on the server under a random name.
+2. The contents of `src.path` are packed into a temporary `.tgz` archive in the temporary directory of the OS. An
+   empty source directory is an error, reported before connecting to the server.
+3. The program connects to the destination server (through the chain, if `via` is set).
+4. The archive is uploaded over SFTP to `/tmp` on the server under a random name. If the upload fails, the partial
+   archive is deleted from the server.
 5. On the server, with the `dst.umask` umask, the archive is unpacked into a temporary directory, its contents are
    copied into `dst.path`, and the contents of `dst.path` are listed. The temporary files on the server are deleted
    whether the step succeeds or fails. If any command of this step fails, the task fails.
@@ -348,6 +351,10 @@ already goes through the gateways.
 All files are copied, including hidden ones (names starting with `.`). Files in `dst.path` are overwritten by files
 with the same names. Files that exist in `dst.path` but not in `src.path` are kept. New files get permissions from
 `dst.umask`; permissions of existing files are not changed.
+
+The temporary archives (local and on the server) and the temporary directory the archive is unpacked into are
+accessible only to their owner, whatever `dst.umask` is: other users of the server can neither read the files while
+they are in `/tmp` nor add their own files to the upload.
 
 The destination server must support SFTP and have `/bin/sh` with `mkdir`, `tar`, `cp` and `rm` (the commands run
 through `sh -c`, so the login shell of the user does not matter), and the user must be able to write to `/tmp` and
@@ -386,6 +393,7 @@ module.exports = {
 | `SSH agent is disabled for this server ...`           | The server has `agent: false` (or top-level `agent: false`) and no `password` or `privateKey`. Set one of them.                                                       |
 | `Host key mismatch for server ...`                    | The server presented a different key. If the key was changed on purpose, update `hostFingerprint`. Otherwise do not connect: someone may be impersonating the server. |
 | `Host key of server ... is not verified`              | `hostKeyCheck: 'strict'` is set and the server has no `hostFingerprint`. Add it.                                                                                      |
+| `the gate could not open a connection to HOST:PORT`   | The gateway named in the message cannot reach the next server. Check `host` and `port` of the next server and `AllowTcpForwarding` on the gateway.                    |
 | `via server "..." for server "..." not found`         | `via` names a server that is not in `servers`.                                                                                                                        |
 | `via chain of server "..." has a loop`                | Servers refer to each other through `via` in a circle. The message shows the circle.                                                                                  |
 | `Unknown task "..."`                                  | No task with this name. The message lists the available tasks.                                                                                                        |

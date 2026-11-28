@@ -28,7 +28,8 @@ const SRC_PORT = 0;
 /**
  * Поднять туннель: локальный TCP-сервер, каждое входящее соединение которого пробрасывается
  * через SSH-сервер-шлюз на dstHost:dstPort. Сервер закрывается сам, когда последнее соединение завершено.
- * Обработчик onError обязателен: без него ошибка шлюза уронит процесс.
+ * Обработчик onError получает ошибки шлюза (подключение, аутентификация, проброс) и обязателен:
+ * без него ошибка уронит процесс.
  */
 function createTunnel(config: TunnelConfig, onError: (error: Error) => void): Promise<Tunnel> {
   const env = process.env;
@@ -42,33 +43,22 @@ function createTunnel(config: TunnelConfig, onError: (error: Error) => void): Pr
   };
 
   const sockets = new Set<net.Socket>();
-  const clients = new Set<Client>();
+  const disconnects = new Set<() => void>();
 
   const server = net.createServer((netConnection: net.Socket) => {
     sockets.add(netConnection);
     const sshConnection = new Client();
-    clients.add(sshConnection);
 
-    netConnection.on('error', (error) => {
-      server.emit('error', error);
-    });
-    netConnection.on('close', () => {
-      sockets.delete(netConnection);
-      clients.delete(sshConnection);
-      sshConnection.end();
-      if (sockets.size === 0) {
-        setTimeout(() => {
-          if (sockets.size === 0) {
-            server.close();
-          }
-        }, 2);
-      }
+    // Ошибки локального сокета - следствие закрытия соединения клиентом туннеля (например, целевой сервер
+    // отклонил ключ хоста), а не сбой шлюза: не сообщаем о них, чтобы не подменить настоящую причину
+    netConnection.on('error', () => {
+      netConnection.destroy();
     });
 
     sshConnection.on('error', (error) => {
       // Без шлюза соединению дальше некуда идти: закрываем, чтобы следующий участник цепочки не ждал таймаута
       netConnection.destroy();
-      server.emit('error', error);
+      onError(error);
     });
     // Шлюз мог закрыть соединение и без ошибки
     sshConnection.on('close', () => {
@@ -78,7 +68,13 @@ function createTunnel(config: TunnelConfig, onError: (error: Error) => void): Pr
       sshConnection.forwardOut(SRC_HOST, SRC_PORT, config.dstHost, config.dstPort, (err, sshStream: ClientChannel) => {
         if (err) {
           netConnection.destroy();
-          server.emit('error', err);
+          onError(
+            new Error(
+              `the gate could not open a connection to ${config.dstHost}:${config.dstPort} ` +
+                `(${err.message || 'channel open failure'}). Check host and port of the next server ` +
+                `and that the gate allows TCP forwarding (AllowTcpForwarding)`,
+            ),
+          );
           return;
         }
         sshStream.on('error', () => {
@@ -91,15 +87,29 @@ function createTunnel(config: TunnelConfig, onError: (error: Error) => void): Pr
       });
     });
 
-    connectClient(sshConnection, prepared, { host: config.host, port: config.port });
+    const disconnect = connectClient(sshConnection, prepared, { host: config.host, port: config.port });
+    disconnects.add(disconnect);
+
+    netConnection.on('close', () => {
+      sockets.delete(netConnection);
+      disconnects.delete(disconnect);
+      disconnect();
+      if (sockets.size === 0) {
+        setTimeout(() => {
+          if (sockets.size === 0) {
+            server.close();
+          }
+        }, 2);
+      }
+    });
   });
 
   const close = () => {
     server.close();
     sockets.forEach((socket) => socket.destroy());
-    clients.forEach((client) => client.end());
+    disconnects.forEach((disconnect) => disconnect());
     sockets.clear();
-    clients.clear();
+    disconnects.clear();
   };
 
   return new Promise((resolve, reject) => {

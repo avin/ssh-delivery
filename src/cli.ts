@@ -47,8 +47,17 @@ void (async () => {
         array: true,
         description: 'Config file (can be repeated). Default config files in the current directory are not read then',
       })
+      // Опечатка в опции (например, --confg) не должна молча игнорироваться
+      .strictOptions()
       .help()
       .version().argv;
+
+    if (argv._.length > 1) {
+      throw new Error(
+        `Only one task can be run at a time, got: ${argv._.map(String).join(', ')}. ` +
+          `Usage: delivery <task> [-c <config file>]...`,
+      );
+    }
 
     const config = loadConfig(argv.config);
 

@@ -103,3 +103,20 @@ test('hostFingerprint format is checked', () => {
   config.servers.web.hostFingerprint = `SHA256:${'A'.repeat(43)}`;
   assert.deepEqual(errorProperties(config), []);
 });
+
+test('privateKey must be key contents, not a path', () => {
+  const config = validConfig();
+  config.servers.web.privateKey = '~/.ssh/id_ed25519';
+  assert.deepEqual(errorProperties(config), ['servers.web.privateKey']);
+  config.servers.web.privateKey = Buffer.from('/home/me/.ssh/id_rsa');
+  assert.deepEqual(errorProperties(config), ['servers.web.privateKey']);
+  (config.servers.web as { privateKey: unknown }).privateKey = 42;
+  assert.deepEqual(errorProperties(config), ['servers.web.privateKey']);
+
+  config.servers.web.privateKey = '-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn...\n-----END OPENSSH PRIVATE KEY-----\n';
+  assert.deepEqual(errorProperties(config), []);
+  config.servers.web.privateKey = Buffer.from('-----BEGIN RSA PRIVATE KEY-----\n...');
+  assert.deepEqual(errorProperties(config), []);
+  config.servers.web.privateKey = 'PuTTY-User-Key-File-3: ssh-ed25519\n...';
+  assert.deepEqual(errorProperties(config), []);
+});

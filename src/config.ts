@@ -16,15 +16,21 @@ export const DEFAULT_CONFIG_NAMES = [
 ];
 
 /**
- * Глубокое слияние конфигов. Массивы (например, `before.run`) заменяются целиком:
- * поэлементное слияние lodash смешало бы команды из разных файлов.
+ * Глубокое слияние конфигов. Массивы (например, `before.run`) и Buffer (например, `privateKey`) заменяются целиком:
+ * поэлементное слияние lodash смешало бы команды из разных файлов, а Buffer превратило бы в массив байтов двух ключей.
  */
 export const mergeConfigs = (...configs: Partial<DeliveryOptions>[]): DeliveryOptions =>
   configs.reduce<DeliveryOptions>(
     (result, config) =>
-      mergeWith(result, config, (_objValue: unknown, srcValue: unknown) =>
-        Array.isArray(srcValue) ? [...(srcValue as unknown[])] : undefined,
-      ),
+      mergeWith(result, config, (_objValue: unknown, srcValue: unknown) => {
+        if (Array.isArray(srcValue)) {
+          return [...(srcValue as unknown[])];
+        }
+        if (Buffer.isBuffer(srcValue)) {
+          return Buffer.from(srcValue);
+        }
+        return undefined;
+      }),
     { servers: {}, tasks: {} },
   );
 

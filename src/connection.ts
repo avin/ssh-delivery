@@ -167,9 +167,20 @@ export const prepareConnection = (
 /**
  * Подключить ssh2-клиент к цели (при необходимости через SOCKS5-прокси).
  * Ошибки подключения приходят в событие `error` клиента.
+ * Возвращает функцию отключения: в отличие от `client.end()` она отменяет и подключение,
+ * которое ещё ждёт SOCKS-прокси (иначе клиент подключился бы уже после отмены).
  */
-export const connectClient = (client: Client, prepared: PreparedConnection, target: { host: string; port: number }) => {
+export const connectClient = (
+  client: Client,
+  prepared: PreparedConnection,
+  target: { host: string; port: number },
+): (() => void) => {
   const config = { ...prepared.connectConfig, host: target.host, port: target.port };
+  let cancelled = false;
+  const disconnect = () => {
+    cancelled = true;
+    client.end();
+  };
 
   const connect = (sock?: Socket) => {
     try {
@@ -181,7 +192,7 @@ export const connectClient = (client: Client, prepared: PreparedConnection, targ
 
   if (!prepared.socks) {
     connect();
-    return;
+    return disconnect;
   }
 
   SocksClient.createConnection({
@@ -196,8 +207,19 @@ export const connectClient = (client: Client, prepared: PreparedConnection, targ
     destination: target,
     timeout: 10000,
   })
-    .then((info) => connect(info.socket))
-    .catch((error: Error) => client.emit('error', error));
+    .then((info) => {
+      if (cancelled) {
+        info.socket.destroy();
+        return;
+      }
+      connect(info.socket);
+    })
+    .catch((error: Error) => {
+      if (!cancelled) {
+        client.emit('error', error);
+      }
+    });
+  return disconnect;
 };
 
 type AgentState = { reachable: false; error: string } | { reachable: true; keys: number };

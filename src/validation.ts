@@ -5,6 +5,8 @@ const isAgentValue = (value: unknown) => value === undefined || value === false 
 const isHostKeyCheck = (value: unknown) => value === undefined || value === 'warn' || value === 'strict';
 const FINGERPRINT_REGEX = /^SHA256:[A-Za-z0-9+/]{43}=?$/;
 export const UMASK_REGEX = /^[0-7]{3,4}$/;
+// Форматы закрытых ключей, которые понимает ssh2: PEM/PKCS#8, OpenSSH, PuTTY
+const PRIVATE_KEY_REGEX = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-File-/;
 
 export type ValidationError = { property: string; message: string; actual?: unknown };
 
@@ -52,6 +54,19 @@ const validateServers = (servers: unknown, push: (property: string, actual: unkn
         push(prop(key), server[key], 'must be a string');
       }
     });
+    if (server.privateKey !== undefined) {
+      const key = server.privateKey;
+      if (typeof key !== 'string' && !Buffer.isBuffer(key)) {
+        push(prop('privateKey'), key, 'must be a string or Buffer with the private key contents');
+      } else if (key.length && !PRIVATE_KEY_REGEX.test(key.toString())) {
+        push(
+          prop('privateKey'),
+          Buffer.isBuffer(key) ? '<Buffer>' : key,
+          'must be the private key contents, not a path to it: ' +
+            "privateKey: fs.readFileSync('/home/me/.ssh/id_ed25519')",
+        );
+      }
+    }
     if (!isAgentValue(server.agent)) {
       push(prop('agent'), server.agent, 'must be a path to SSH agent socket/pipe or false');
     }

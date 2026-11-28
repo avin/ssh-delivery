@@ -72,3 +72,13 @@ test('loadConfig wraps syntax errors with the file path', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('mergeConfigs replaces Buffers (privateKey) instead of merging them byte by byte', () => {
+  const merged = mergeConfigs(
+    { servers: { web: { privateKey: Buffer.from('first-long-key') } } } as unknown as Partial<DeliveryOptions>,
+    { servers: { web: { privateKey: Buffer.from('second') } } } as unknown as Partial<DeliveryOptions>,
+  );
+  const key = merged.servers.web.privateKey;
+  assert.ok(Buffer.isBuffer(key));
+  assert.equal(key.toString(), 'second');
+});

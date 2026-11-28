@@ -8,6 +8,7 @@ import fs from 'fs';
 import * as tar from 'tar';
 import { makeRandomFileName, shellQuote } from './utils/string';
 import { ChildProcess, spawn } from 'child_process';
+import { UMASK_REGEX } from './validation';
 
 // Исторический дефолт: файлы доступны на запись всем, на это полагаются развёртывания с несколькими пользователями.
 // Ужесточить можно через umask в корне конфига, у сервера или dst.umask задачи (например, '022')
@@ -39,8 +40,23 @@ const resolveHighWaterMark = (value: number | undefined): number | undefined => 
 };
 
 /**
+ * Путь на сервере как аргумент shell. `~` и `~/...` раскрываются в домашний каталог, как при вводе пути в shell,
+ * остальное экранируется целиком
+ */
+export const quoteRemotePath = (remotePath: string) => {
+  if (remotePath === '~') {
+    return '"$HOME"';
+  }
+  if (remotePath.startsWith('~/')) {
+    const rest = remotePath.slice(2);
+    return rest ? `"$HOME"/${shellQuote(rest)}` : '"$HOME"';
+  }
+  return shellQuote(remotePath);
+};
+
+/**
  * Скрипт распаковки архива на сервере. Выполняется через `sh -c`, поэтому не зависит от login shell пользователя.
- * Временные файлы удаляются при любом исходе, код выхода - первой упавшей команды.
+ * Временные файлы удаляются при любом исходе (в том числе при обрыве соединения), код выхода - первой упавшей команды.
  */
 export const buildUnpackCommand = ({
   archivePath,
@@ -51,18 +67,34 @@ export const buildUnpackCommand = ({
   dstPath: string;
   umask?: string;
 }) => {
+  // Значение попадает в скрипт без экранирования: проверяем и при вызове из библиотеки, минуя валидацию конфига
+  if (!UMASK_REGEX.test(umask)) {
+    throw new Error(`Invalid umask "${umask}": must be an octal string, e.g. '0000' or '022'`);
+  }
   const q = shellQuote;
-  const extractDir = `${archivePath}_extr`;
+  const dst = quoteRemotePath(dstPath);
+  // Закрытый каталог в общем /tmp: при umask 0000 распакованные файлы доступны на запись всем,
+  // и без него другой пользователь сервера мог бы подложить файл, который скопируется в dst.path
+  const workDir = `${archivePath}_extr`;
+  const extractDir = `${workDir}/files`;
   const script = [
-    `trap ${q(`rm -rf ${q(archivePath)} ${q(extractDir)}`)} EXIT`,
-    `umask ${umask}`,
-    `mkdir -p ${q(dstPath)}`,
+    `trap ${q(`rm -rf ${q(archivePath)} ${q(workDir)}`)} EXIT`,
+    // По сигналу (обрыв соединения, kill) shell завершается через exit, чтобы сработала очистка
+    `trap 'exit 129' HUP`,
+    `trap 'exit 130' INT`,
+    `trap 'exit 141' PIPE`,
+    `trap 'exit 143' TERM`,
+    // Права 700 через umask, а не `mkdir -m`: тот делает отдельный chmod, который не везде доступен.
     // Без -p: каталог не должен существовать заранее (общий /tmp)
-    `mkdir ${q(extractDir)}`,
+    `umask 077`,
+    `mkdir -- ${q(workDir)}`,
+    `umask ${umask}`,
+    `mkdir -p -- ${dst}`,
+    `mkdir -- ${q(extractDir)}`,
     `tar zxf ${q(archivePath)} -C ${q(extractDir)}`,
-    `cp -r ${q(`${extractDir}/.`)} ${q(dstPath)}`,
-    `echo ${q(dstPath)}`,
-    `ls -alh ${q(dstPath)}`,
+    `cp -r -- ${q(`${extractDir}/.`)} ${dst}`,
+    `printf '%s\\n' ${dst}`,
+    `ls -alh -- ${dst}`,
   ].join(' && ');
   return `sh -c ${q(script)}`;
 };
@@ -94,7 +126,8 @@ export const resolveServersChain = (target: ServerOptions, servers: Record<strin
   return chain.reverse();
 };
 
-type ActiveConnection = { client: Client; tunnels: Tunnel[] };
+// disconnect закрывает и подключение, которое ещё ждёт SOCKS-прокси (client.end() на нём ничего не делает)
+type ActiveConnection = { disconnect: () => void; tunnels: Tunnel[] };
 
 export class Delivery {
   private options!: DeliveryOptions;
@@ -126,7 +159,7 @@ export class Delivery {
       return;
     }
     this.activeConnection = null;
-    connection.client.end();
+    connection.disconnect();
     connection.tunnels.forEach((tunnel) => tunnel.close());
   }
 
@@ -201,10 +234,12 @@ export class Delivery {
     }
     this.throwIfAborted();
 
-    const dstSshConnection = await this.createSshConnection(dstServerOptions);
     try {
-      this.throwIfAborted();
+      // Архив собирается до подключения: ошибки в src.path видны без обращения к серверу,
+      // и соединение не простаивает (и не рвётся по таймауту неактивности) во время упаковки
       const uploadingArchivePath = await this.prepareUploadArchive(taskOptions);
+      this.throwIfAborted();
+      const dstSshConnection = await this.createSshConnection(dstServerOptions);
       this.throwIfAborted();
       // Имя на сервере независимо от локального: при доставке на localhost это иначе был бы один и тот же файл
       const remoteArchivePath = path.posix.join(REMOTE_TMP_DIR, `${makeRandomFileName()}.tgz`);
@@ -295,7 +330,10 @@ export class Delivery {
     // Первая ошибка в цепочке туннелей - настоящая причина, остальные её следствия
     let tunnelFailure: { error: Error; prepared: PreparedConnection } | null = null;
     const sshConnection = new Client();
-    const connection: ActiveConnection = { client: sshConnection, tunnels: [] };
+    let cancelConnect = () => {
+      sshConnection.end();
+    };
+    const connection: ActiveConnection = { disconnect: () => cancelConnect(), tunnels: [] };
     // Регистрируем сразу, чтобы abort() мог закрыть и недостроенную цепочку
     this.activeConnection = connection;
     const dstPrepared = preparedChain[preparedChain.length - 1];
@@ -335,21 +373,31 @@ export class Delivery {
         sshConnection.once('ready', () => resolve()).on('error', reject);
         // Соединение может закрыться без ошибки (например, оборвался туннель после обмена заголовками)
         sshConnection.once('close', () => reject(new Error('Connection closed before authentication completed')));
-        connectClient(sshConnection, dstPrepared, dstConnectionTarget);
+        cancelConnect = connectClient(sshConnection, dstPrepared, dstConnectionTarget);
       });
+      // abort() мог прийти, пока подключение шло через SOCKS-прокси
+      this.throwIfAborted();
     } catch (error) {
       process.stdout.write('FAIL\n');
       flushWarnings();
       if (this.activeConnection === connection) {
         this.activeConnection = null;
       }
-      sshConnection.end();
+      cancelConnect();
       connection.tunnels.forEach((tunnel) => tunnel.close());
       if (this.aborted) {
         throw new Error('Delivery aborted');
       }
-      const failure = (tunnelFailure as { error: Error; prepared: PreparedConnection } | null) || {
-        error: error as Error,
+      // Ошибку ключа хоста или аутентификации целевого сервера туннель не вызывает: до этих этапов он уже отработал,
+      // а его ошибки после - следствие закрытия соединения целевым сервером
+      const dstError = error as Error & { level?: string };
+      const isDstOwnFailure =
+        dstPrepared.getHostKeyError() !== undefined ||
+        dstError.level === 'client-authentication' ||
+        dstError.level === 'agent';
+      const failure = (!isDstOwnFailure &&
+        (tunnelFailure as { error: Error; prepared: PreparedConnection } | null)) || {
+        error: dstError,
         prepared: dstPrepared,
       };
       throw await explainConnectionError(failure.error, failure.prepared);
@@ -391,6 +439,8 @@ export class Delivery {
       {
         gzip: true,
         file: archivePath,
+        // Архив может содержать секреты сборки: в общем временном каталоге он доступен только владельцу
+        mode: 0o600,
         cwd,
         portable: true,
         filter: (entryPath) => path.resolve(cwd, entryPath) !== archivePath,
@@ -498,8 +548,11 @@ export class Delivery {
         const preferredChunkSize = writeHighWaterMark || readHighWaterMark;
         const fastPutOptions: {
           chunkSize?: number;
+          mode: number;
           step: (transferred: number, chunk: number, total: number) => void;
         } = {
+          // Архив лежит в общем /tmp сервера: читать и менять его может только владелец
+          mode: 0o600,
           step: (transferred: number) => {
             renderProgress(transferred);
           },
@@ -509,8 +562,16 @@ export class Delivery {
         }
 
         sftp.fastPut(srcPath, dstPath, fastPutOptions, (fastPutError?: Error | null) => {
-          sftp.end();
-          done(fastPutError || undefined);
+          if (!fastPutError) {
+            sftp.end();
+            done();
+            return;
+          }
+          // Недогруженный архив не должен занимать /tmp (частая причина ошибки - нет места на диске)
+          sftp.unlink(dstPath, () => {
+            sftp.end();
+            done(fastPutError);
+          });
         });
       });
     });

@@ -5,10 +5,12 @@ import * as os from 'os';
 import * as path from 'path';
 import { spawnSync } from 'child_process';
 import * as tar from 'tar';
-import { buildUnpackCommand, Delivery, resolveServersChain, resolveUmask } from '../src/delivery';
+import { buildUnpackCommand, Delivery, quoteRemotePath, resolveServersChain, resolveUmask } from '../src/delivery';
 import { DeliveryOptions, ServerOptions, TaskOptions } from '../src/types';
-import { shellQuote } from '../src/utils/string';
+import { makeRandomFileName, shellQuote } from '../src/utils/string';
+import { randomBytes } from 'crypto';
 import { hasPosixShell, localTmpForRemote, startSshServer, TestSshServer } from './helpers/sshServer';
+import { startSocksServer } from './helpers/socksServer';
 
 const posix = hasPosixShell();
 const node = JSON.stringify(process.execPath);
@@ -59,6 +61,62 @@ describe('shell quoting', { skip: !posix && 'no POSIX shell' }, () => {
     const custom = buildUnpackCommand({ archivePath: '/tmp/a.tgz', dstPath: '/var/www', umask: '022' });
     assert.ok(custom.includes('umask 022 &&'));
     assert.ok(!custom.includes('umask 0000'));
+  });
+
+  test('buildUnpackCommand rejects a umask that is not an octal string', () => {
+    assert.throws(
+      () => buildUnpackCommand({ archivePath: '/tmp/a.tgz', dstPath: '/x', umask: '022; id' }),
+      /Invalid umask/,
+    );
+  });
+
+  test('quoteRemotePath expands ~ like a shell and quotes everything else', () => {
+    const expand = (p: string) =>
+      spawnSync('sh', ['-c', `printf %s ${quoteRemotePath(p)}`], {
+        encoding: 'utf8',
+        env: { ...process.env, HOME: '/home/me' },
+      }).stdout;
+    assert.equal(expand('~'), '/home/me');
+    assert.equal(expand('~/'), '/home/me');
+    assert.equal(expand("~/www/it's $HOME"), "/home/me/www/it's $HOME");
+    assert.equal(expand('/var/~/x'), '/var/~/x');
+    assert.equal(expand('~other/x'), '~other/x');
+  });
+
+  test('the unpack script delivers into ~/... and removes its temp files', async () => {
+    const home = makeTmpDir();
+    const src = makeTmpDir();
+    // Архив в /tmp, как на сервере: GNU tar принял бы путь вида C:/... за host:path
+    const remoteTmp = localTmpForRemote();
+    const archiveName = `${makeRandomFileName('ssh-delivery-test')}.tgz`;
+    const leftovers = () => fs.readdirSync(remoteTmp).filter((name) => name.startsWith(archiveName));
+    try {
+      fs.mkdirSync(path.join(src, 'sub'));
+      fs.writeFileSync(path.join(src, 'sub', 'a.txt'), 'a');
+      fs.writeFileSync(path.join(src, '-dash'), 'd');
+      await tar.c(
+        { gzip: true, file: path.join(remoteTmp, archiveName), cwd: src, portable: true },
+        fs.readdirSync(src),
+      );
+
+      const result = spawnSync(
+        'sh',
+        ['-c', buildUnpackCommand({ archivePath: `/tmp/${archiveName}`, dstPath: '~/site dir', umask: '022' })],
+        { encoding: 'utf8', env: { ...process.env, HOME: home.replace(/\\/g, '/') } },
+      );
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(fs.readFileSync(path.join(home, 'site dir', 'sub', 'a.txt'), 'utf8'), 'a');
+      assert.equal(fs.readFileSync(path.join(home, 'site dir', '-dash'), 'utf8'), 'd');
+      assert.deepEqual(leftovers(), [], 'archive and work dir are removed');
+    } finally {
+      [home, src].forEach((dir) => fs.rmSync(dir, { recursive: true, force: true }));
+      leftovers().forEach((name) => fs.rmSync(path.join(remoteTmp, name), { recursive: true, force: true }));
+    }
+  });
+
+  test('the unpack script extracts into a directory closed to other users', () => {
+    const command = buildUnpackCommand({ archivePath: '/tmp/a.tgz', dstPath: '/x' });
+    assert.match(command, /umask 077 && mkdir -- '\\''\/tmp\/a\.tgz_extr'\\'' && umask 0000 &&/);
   });
 });
 
@@ -118,6 +176,18 @@ describe('Delivery', () => {
         delivery.prepareUploadArchive({ ...baseOptions().tasks.deploy, src: { path: dir } }),
         /is empty, nothing to upload/,
       );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('an empty source fails before connecting to the server', async () => {
+    const dir = makeTmpDir();
+    try {
+      const options = baseOptions({ src: { path: dir } });
+      // Порт, на котором никто не слушает: подключение дало бы другую ошибку
+      options.servers.web.port = 1;
+      await assert.rejects(new Delivery(options).run('deploy'), /is empty, nothing to upload/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -247,6 +317,65 @@ describe('end-to-end through an SSH gate', { skip: !posix && 'no POSIX shell wit
       ),
       /Authentication failed on server "gate"/,
     );
+  });
+
+  test('wrong password of the destination behind a gate is reported for the destination', async () => {
+    const src = makeSource();
+    const options = makeOptions({ srcPath: src, dstPath: path.join(workDir, 'dst4') });
+    options.servers.web.password = 'wrong';
+    await assert.rejects(new Delivery(options).run('deploy'), /Authentication failed on server "web"/);
+  });
+
+  test('host key mismatch of the destination behind a gate is reported for the destination', async () => {
+    const src = makeSource();
+    const options = makeOptions({ srcPath: src, dstPath: path.join(workDir, 'dst5') });
+    options.servers.web.hostFingerprint = `SHA256:${'A'.repeat(43)}`;
+    await assert.rejects(new Delivery(options).run('deploy'), /Host key mismatch for server "web"/);
+  });
+
+  test('a gate that cannot reach the next server is reported with the address', async () => {
+    const src = makeSource();
+    const options = makeOptions({ srcPath: src, dstPath: path.join(workDir, 'dst6') });
+    options.servers.web.port = 1;
+    await assert.rejects(
+      new Delivery(options).run('deploy'),
+      /server "gate".*could not open a connection to 127\.0\.0\.1:1/,
+    );
+  });
+
+  test('delivers through a SOCKS5 proxy in front of the gate', async () => {
+    const socks = await startSocksServer();
+    try {
+      const src = makeSource();
+      const dst = path.join(workDir, 'dst-socks');
+      await new Delivery(
+        makeOptions({ srcPath: src, dstPath: dst, gate: { socksProxyHost: '127.0.0.1', socksProxyPort: socks.port } }),
+      ).run('deploy');
+      assert.ok(fs.existsSync(path.join(dst, 'index.html')));
+      assert.equal(socks.connectedCount(), 1);
+    } finally {
+      await socks.close();
+    }
+  });
+
+  test('a failed upload removes the partial archive on the server', async () => {
+    const failingServer = await startSshServer(credentials, { failWriteAfterBytes: 10 });
+    try {
+      const src = makeSource();
+      // Несжимаемые данные: архив заведомо больше порога
+      fs.writeFileSync(path.join(src, 'random.bin'), randomBytes(256 * 1024));
+      const options = makeOptions({ srcPath: src, dstPath: path.join(workDir, 'dst7') });
+      options.servers = {
+        web: { ...options.servers.web, port: failingServer.port, hostFingerprint: failingServer.fingerprint },
+      };
+      delete options.servers.web.via;
+      const remoteBefore = listArchives(remoteTmp);
+
+      await assert.rejects(new Delivery(options).run('deploy'), /No space left on device/);
+      assert.deepEqual(listArchives(remoteTmp), remoteBefore);
+    } finally {
+      await failingServer.close();
+    }
   });
 
   test('host key mismatch on the gate is reported', async () => {

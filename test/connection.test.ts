@@ -2,13 +2,17 @@ import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { createHash } from 'crypto';
 import {
+  connectClient,
   DEFAULT_WINDOWS_AGENT_PIPE,
   fingerprintOf,
   plainSecretWarnings,
   prepareConnection,
   resolveAgent,
 } from '../src/connection';
+import { Client } from 'ssh2';
 import { ServerOptions } from '../src/types';
+import { startSshServer } from './helpers/sshServer';
+import { startSocksServer } from './helpers/socksServer';
 
 const server = (options: Partial<ServerOptions> = {}): ServerOptions => ({
   name: 'web',
@@ -102,4 +106,40 @@ test('hostVerifier: mismatch and strict mode reject, warn mode warns', () => {
   const warn = verify({});
   assert.equal(warn.accepted, true);
   assert.equal(warn.warnings.length, 1);
+});
+
+test('connectClient: disconnect cancels a connection still waiting for the SOCKS proxy', async () => {
+  const credentials = { username: 'deployer', password: 'secret' };
+  const sshServer = await startSshServer(credentials);
+  const socks = await startSocksServer({ delayMs: 150 });
+  try {
+    const prepared = prepareConnection(
+      server({
+        host: '127.0.0.1',
+        port: sshServer.port,
+        ...credentials,
+        socksProxyHost: '127.0.0.1',
+        socksProxyPort: socks.port,
+        hostFingerprint: sshServer.fingerprint,
+      }),
+      { allowPlainPassword: true },
+      () => undefined,
+    );
+    const client = new Client();
+    let ready = false;
+    client.on('ready', () => {
+      ready = true;
+    });
+    client.on('error', () => undefined);
+
+    const disconnect = connectClient(client, prepared, { host: '127.0.0.1', port: sshServer.port });
+    disconnect();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    assert.equal(ready, false, 'the client must not connect after disconnect()');
+    client.end();
+  } finally {
+    await socks.close();
+    await sshServer.close();
+  }
 });
