@@ -27,6 +27,8 @@ export const DEFAULT_UMASK = '0000';
 export const resolveUmask = (task: TaskOptions, server: ServerOptions, options: DeliveryOptions) =>
   task.dst.umask ?? server.umask ?? options.umask ?? DEFAULT_UMASK;
 const REMOTE_TMP_DIR = '/tmp';
+// Архив в общем временном каталоге сервера доступен только владельцу
+const ARCHIVE_FILE_MODE = 0o600;
 
 /**
  * Завершить локальную команду вместе с запущенными из неё процессами.
@@ -244,6 +246,12 @@ export class Delivery {
     this.running = true;
     try {
       await this.runTask(taskName);
+    } catch (error) {
+      // Закрытое при прерывании соединение даёт свои ошибки (например, сбой распаковки), но причина - abort()
+      if (this.aborted) {
+        throw new Error('Delivery aborted');
+      }
+      throw error;
     } finally {
       this.running = false;
     }
@@ -360,22 +368,36 @@ export class Delivery {
       warnings.splice(0).forEach((warning) => console.warn(`\x1b[33m  ⚠ ${warning}\x1b[0m`));
     };
     const lastIndex = serversChain.length - 1;
-    const preparedChain = serversChain.map((server, i) => {
-      const prepared = prepareConnection(server, defaults, (warning) => warnings.push(warning));
-      return i < lastIndex ? withGateUsername(prepared) : prepared;
-    });
+    // Имя пользователя шлюза подставляется до подготовки, чтобы сообщения об ошибках называли настоящее имя
+    const preparedChain = serversChain.map((server, i) =>
+      prepareConnection(i < lastIndex ? withGateUsername(server) : server, defaults, (warning) =>
+        warnings.push(warning),
+      ),
+    );
     flushWarnings();
 
     process.stdout.write('• Prepare SSH connection... ');
 
     const disconnects: (() => void)[] = [];
+    // Отклоняет ожидание текущего шага. Без этого abort() во время подключения через SOCKS-прокси подвесил бы
+    // доставку: отменённый клиент ssh2 не выдаёт ни ready, ни error, ни close
+    let rejectPending: ((error: Error) => void) | null = null;
+    const step = <T>(start: (resolve: (value: T) => void, reject: (error: Error) => void) => void) =>
+      new Promise<T>((resolve, reject) => {
+        rejectPending = reject;
+        start(resolve, reject);
+      }).finally(() => {
+        rejectPending = null;
+      });
     // Сначала целевой сервер, затем шлюзы в обратном порядке
     const connection: ActiveConnection = {
-      disconnect: () =>
+      disconnect: () => {
+        rejectPending?.(new Error('Connection cancelled'));
         disconnects
           .splice(0)
           .reverse()
-          .forEach((disconnect) => disconnect()),
+          .forEach((disconnect) => disconnect());
+      },
     };
     // Регистрируем сразу, чтобы abort() мог закрыть и недостроенную цепочку
     this.activeConnection = connection;
@@ -398,7 +420,7 @@ export class Delivery {
             upstreamFailure ||= { error, prepared: preparedChain[i] };
           }
         });
-        await new Promise<void>((resolve, reject) => {
+        await step<void>((resolve, reject) => {
           hopClient.once('ready', () => resolve()).on('error', reject);
           // Соединение может закрыться без ошибки (например, оборвался канал шлюза после обмена заголовками)
           hopClient.once('close', () => reject(new Error('Connection closed before authentication completed')));
@@ -414,7 +436,10 @@ export class Delivery {
         this.throwIfAborted();
 
         if (i < lastIndex) {
-          sock = await forwardOut(hopClient, serversChain[i + 1].host as string, serversChain[i + 1].port as number);
+          const next = serversChain[i + 1];
+          sock = await step<Duplex>((resolve, reject) => {
+            forwardOut(hopClient, next.host as string, next.port as number).then(resolve, reject);
+          });
           this.throwIfAborted();
         } else {
           client = hopClient;
@@ -575,7 +600,7 @@ export class Delivery {
 
       sshConnection.sftp((err, sftp) => {
         if (err) {
-          return done(err);
+          return done(new Error(`Could not start an SFTP session on the server: ${err.message}`));
         }
         clearTimeout(sftpOpenTimeout);
         if (settled) {
@@ -595,8 +620,8 @@ export class Delivery {
           mode: number;
           step: (transferred: number, chunk: number, total: number) => void;
         } = {
-          // Архив лежит в общем /tmp сервера: читать и менять его может только владелец
-          mode: 0o600,
+          // На случай сервера, который не применил права при создании файла
+          mode: ARCHIVE_FILE_MODE,
           step: (transferred: number) => {
             renderProgress(transferred);
           },
@@ -605,16 +630,37 @@ export class Delivery {
           fastPutOptions.chunkSize = preferredChunkSize;
         }
 
-        sftp.fastPut(srcPath, dstPath, fastPutOptions, (fastPutError?: Error | null) => {
-          if (!fastPutError) {
-            sftp.end();
-            done();
-            return;
-          }
+        const fail = (error: Error) => {
           // Недогруженный архив не должен занимать /tmp (частая причина ошибки - нет места на диске)
           sftp.unlink(dstPath, () => {
             sftp.end();
-            done(fastPutError);
+            done(new Error(`Uploading the archive to ${dstPath} failed: ${error.message}`));
+          });
+        };
+
+        // Архив лежит в общем /tmp сервера. fastPut создаёт файл с правами по умолчанию (обычно 0644) и меняет их
+        // только после открытия: другой пользователь успел бы открыть файл на чтение и прочитать архив, пока он
+        // пишется. Поэтому файл создаётся заранее сразу с правами 0600, а флаг x гарантирует, что это новый файл,
+        // а не подложенный кем-то заранее (или ссылка на чужой файл)
+        sftp.open(dstPath, 'wx', { mode: ARCHIVE_FILE_MODE }, (openError, handle) => {
+          if (openError) {
+            sftp.end();
+            done(new Error(`Could not create the archive ${dstPath} on the server: ${openError.message}`));
+            return;
+          }
+          sftp.close(handle, (closeError) => {
+            if (closeError) {
+              fail(closeError);
+              return;
+            }
+            sftp.fastPut(srcPath, dstPath, fastPutOptions, (fastPutError?: Error | null) => {
+              if (fastPutError) {
+                fail(fastPutError);
+                return;
+              }
+              sftp.end();
+              done();
+            });
           });
         });
       });

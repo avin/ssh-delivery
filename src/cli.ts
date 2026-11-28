@@ -45,8 +45,12 @@ void (async () => {
         alias: 'c',
         type: 'string',
         array: true,
+        // Один файл на флаг: иначе в `delivery -c a.js deploy` имя задачи считалось бы вторым конфигом
+        nargs: 1,
         description: 'Config file (can be repeated). Default config files in the current directory are not read then',
       })
+      // Имя задачи - строка: `007` или `1e3` не должны превращаться в числа
+      .parserConfiguration({ 'parse-positional-numbers': false })
       // Опечатка в опции (например, --confg) не должна молча игнорироваться
       .strictOptions()
       .help()

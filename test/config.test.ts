@@ -53,7 +53,7 @@ test('loadConfig reports invalid config with details', () => {
   const configPath = path.join(dir, 'bad.config.js');
   fs.writeFileSync(configPath, `module.exports = { servers: { web: {} }, tasks: {} };`);
   try {
-    assert.throws(() => loadConfig([configPath]), /Wrong config:[\s\S]*servers\.web\.host/);
+    assert.throws(() => loadConfig([configPath], { homeDir: dir }), /Wrong config:[\s\S]*servers\.web\.host/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -65,7 +65,7 @@ test('loadConfig wraps syntax errors with the file path', () => {
   fs.writeFileSync(configPath, `module.exports = {`);
   try {
     assert.throws(
-      () => loadConfig([configPath]),
+      () => loadConfig([configPath], { homeDir: dir }),
       (error: Error) => error.message.includes(configPath),
     );
   } finally {
@@ -81,4 +81,40 @@ test('mergeConfigs replaces Buffers (privateKey) instead of merging them byte by
   const key = merged.servers.web.privateKey;
   assert.ok(Buffer.isBuffer(key));
   assert.equal(key.toString(), 'second');
+});
+
+test('resolveConfigSources: an explicit config that is also a home default stays required', () => {
+  const sources = resolveConfigSources([path.join('/home/me', '.deliveryrc.js')], '/project', '/home/me');
+  const home = sources.find((source) => source.path === path.resolve('/home/me', '.deliveryrc.js'));
+  assert.equal(home?.required, true);
+  assert.equal(sources.filter((source) => source.path === home?.path).length, 1);
+});
+
+const withConfigFile = (name: string, contents: string, check: (configPath: string) => void) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-delivery-test-'));
+  const configPath = path.join(dir, name);
+  fs.writeFileSync(configPath, contents);
+  try {
+    check(configPath);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+test('loadConfig accepts a config compiled from an ES module (exports.default)', () => {
+  withConfigFile(
+    'esm.config.js',
+    `Object.defineProperty(exports, '__esModule', { value: true });
+     exports.default = { servers: { web: { host: 'h', username: 'u' } }, tasks: {} };`,
+    (configPath) => {
+      // Домашний каталог - каталог теста: конфиги из настоящего ~ не участвуют
+      assert.equal(loadConfig([configPath], { homeDir: path.dirname(configPath) }).servers.web.host, 'h');
+    },
+  );
+});
+
+test('loadConfig rejects a config that does not export an object', () => {
+  withConfigFile('fn.config.js', `module.exports = () => ({});`, (configPath) => {
+    assert.throws(() => loadConfig([configPath], { homeDir: path.dirname(configPath) }), /must export an object/);
+  });
 });

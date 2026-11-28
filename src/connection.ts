@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import os from 'os';
 import { Duplex } from 'stream';
 import { Client, ConnectConfig, createAgent } from 'ssh2';
 import { SocksClient } from 'socks';
@@ -47,8 +48,13 @@ export type PreparedConnection = {
   getHostKeyError: () => Error | undefined;
 };
 
+// null в конфиге значит «не задано», как и отсутствие ключа
+const isSet = (value: unknown) => value !== undefined && value !== null;
+
+const usernameOf = (server: ServerOptions) => server.username || (server as { user?: string }).user || '?';
+
 export const describeServer = (server: ServerOptions) =>
-  `"${server.name}" (${server.username ?? '?'}@${String(server.host)}:${server.port ?? 22})`;
+  `"${server.name}" (${usernameOf(server)}@${String(server.host)}:${server.port ?? 22})`;
 
 /**
  * SHA256-отпечаток ключа хоста в формате `ssh-keygen -lf`
@@ -69,14 +75,14 @@ export const resolveAgent = (
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string | undefined => {
-  const explicit = server.agent !== undefined ? server.agent : defaults.agent;
+  const explicit = isSet(server.agent) ? server.agent : defaults.agent;
   if (explicit === false) {
     return undefined;
   }
   if (typeof explicit === 'string' && explicit.length) {
     return explicit;
   }
-  if (server.password !== undefined || server.privateKey !== undefined) {
+  if (isSet(server.password) || isSet(server.privateKey)) {
     return undefined;
   }
   if (env.SSH_AUTH_SOCK) {
@@ -164,31 +170,34 @@ export const prepareConnection = (
     server,
     connectConfig: connectConfig as ConnectConfig,
     agentPath,
-    agentDisabled: (server.agent !== undefined ? server.agent : defaults.agent) === false,
+    agentDisabled: (isSet(server.agent) ? server.agent : defaults.agent) === false,
     socks,
     getHostKeyError: () => hostKeyError,
   };
 };
 
-/**
- * Параметры подключения к шлюзу: без username берётся имя локального пользователя
- */
-export const withGateUsername = (
-  prepared: PreparedConnection,
-  env: NodeJS.ProcessEnv = process.env,
-): PreparedConnection => {
-  // ssh2 понимает и user как синоним username
-  const { username, user } = prepared.connectConfig as { username?: string; user?: string };
-  if (username || user) {
-    return prepared;
+const localUsername = (env: NodeJS.ProcessEnv) => {
+  const fromEnv = env.TUNNELSSH_USER || env.USER || env.USERNAME;
+  if (fromEnv) {
+    return fromEnv;
   }
-  return {
-    ...prepared,
-    connectConfig: {
-      ...prepared.connectConfig,
-      username: env.TUNNELSSH_USER || env.USER || env.USERNAME || 'root',
-    },
-  };
+  try {
+    return os.userInfo().username || 'root';
+  } catch {
+    return 'root';
+  }
+};
+
+/**
+ * Настройки шлюза: без username берётся имя локального пользователя
+ */
+export const withGateUsername = (server: ServerOptions, env: NodeJS.ProcessEnv = process.env): ServerOptions => {
+  // ssh2 понимает и user как синоним username
+  const { user } = server as { user?: string };
+  if (server.username || user) {
+    return server;
+  }
+  return { ...server, username: localUsername(env) };
 };
 
 /**
@@ -316,10 +325,10 @@ export const explainConnectionError = async (error: Error, prepared: PreparedCon
   }
 
   const hints: string[] = [];
-  if (server.password !== undefined) {
+  if (isSet(server.password)) {
     hints.push('password was rejected or password login is disabled on the server');
   }
-  if (server.privateKey !== undefined) {
+  if (isSet(server.privateKey)) {
     hints.push('the server rejected privateKey (wrong key, passphrase or missing authorized_keys entry)');
   }
   if (agentPath) {
@@ -334,10 +343,10 @@ export const explainConnectionError = async (error: Error, prepared: PreparedCon
     } else {
       hints.push(
         `the server rejected all ${agent.keys} key(s) from SSH agent. ` +
-          `Make sure your public key is in ~/.ssh/authorized_keys of user "${String(server.username)}" on this server`,
+          `Make sure your public key is in ~/.ssh/authorized_keys of user "${usernameOf(server)}" on this server`,
       );
     }
-  } else if (server.password === undefined && server.privateKey === undefined) {
+  } else if (!isSet(server.password) && !isSet(server.privateKey)) {
     hints.push(
       agentDisabled
         ? 'SSH agent is disabled for this server and no password or privateKey is set'

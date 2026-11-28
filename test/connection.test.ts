@@ -149,13 +149,26 @@ test('connectClient: disconnect cancels a connection still waiting for the SOCKS
 });
 
 test('withGateUsername falls back to the local user only when no username or user is set', () => {
-  const prepare = (options: Partial<ServerOptions>) => prepareConnection(server(options), {}, () => undefined);
   const env = { USER: 'local' };
-  const name = (options: Partial<ServerOptions>) =>
-    (withGateUsername(prepare(options), env).connectConfig as { username?: string }).username;
+  const name = (options: Partial<ServerOptions>) => withGateUsername(server(options), env).username;
   assert.equal(name({ username: undefined }), 'local');
   assert.equal(name({ username: 'deploy' }), 'deploy');
   assert.equal(name({ username: undefined, user: 'alias' } as Partial<ServerOptions>), undefined);
+});
+
+test('errors about a gate without username name the local user it logged in as', async () => {
+  const authError = Object.assign(new Error('All configured authentication methods failed'), {
+    level: 'client-authentication',
+  });
+  const gate = withGateUsername(server({ username: undefined, password: 'p' }), { USER: 'local' });
+  const message = (
+    await explainConnectionError(
+      authError,
+      prepareConnection(gate, {}, () => undefined),
+    )
+  ).message;
+  assert.match(message, /"web" \(local@example\.com:22\)/);
+  assert.doesNotMatch(message, /undefined|\?@/);
 });
 
 test('explainConnectionError tells an explicitly disabled agent from a missing one', async () => {

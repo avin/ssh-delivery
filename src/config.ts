@@ -51,32 +51,58 @@ export const resolveConfigSources = (
       : DEFAULT_CONFIG_NAMES.map((name) => ({ path: path.resolve(cwd, name), required: false }))),
   ];
 
-  // Если текущий каталог - домашний, не читаем один файл дважды
-  const seen = new Set<string>();
-  return sources.filter(({ path: p }) => {
-    const key = process.platform === 'win32' ? p.toLowerCase() : p;
-    if (seen.has(key)) {
-      return false;
+  // Если текущий каталог - домашний (или через -c передан файл из домашнего каталога), не читаем один файл дважды.
+  // Файл, переданный явно, остаётся обязательным
+  const result: ConfigSource[] = [];
+  const byKey = new Map<string, ConfigSource>();
+  sources.forEach((source) => {
+    const key = process.platform === 'win32' ? source.path.toLowerCase() : source.path;
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.required ||= source.required;
+      return;
     }
-    seen.add(key);
-    return true;
+    byKey.set(key, source);
+    result.push(source);
   });
+  return result;
 };
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 const loadConfigFile = (configPath: string): Partial<DeliveryOptions> => {
+  let loaded: unknown;
   try {
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-    const loaded = require(configPath);
-    return loaded as Partial<DeliveryOptions>;
+    loaded = require(configPath);
   } catch (error) {
-    throw new Error(`Failed to load config ${configPath}: ${(error as Error)?.message || String(error)}`);
+    const hint =
+      (error as NodeJS.ErrnoException)?.code === 'ERR_REQUIRE_ESM'
+        ? '. The config is an ES module: use module.exports = {...} or rename the file to .cjs'
+        : '';
+    throw new Error(`Failed to load config ${configPath}: ${(error as Error)?.message || String(error)}${hint}`);
   }
+  // ES-модуль (`export default`), загруженный через require (Node.js 22+) или собранный из TypeScript
+  if (
+    isPlainObject(loaded) &&
+    'default' in loaded &&
+    (loaded.__esModule === true || (loaded as { [Symbol.toStringTag]?: string })[Symbol.toStringTag] === 'Module')
+  ) {
+    loaded = loaded.default;
+  }
+  if (!isPlainObject(loaded)) {
+    throw new Error(`Config ${configPath} must export an object (module.exports = { servers, tasks })`);
+  }
+  return loaded as Partial<DeliveryOptions>;
 };
 
-export const loadConfig = (explicitPaths: string[] | undefined): DeliveryOptions => {
+export const loadConfig = (
+  explicitPaths: string[] | undefined,
+  { cwd = process.cwd(), homeDir = os.homedir() }: { cwd?: string; homeDir?: string } = {},
+): DeliveryOptions => {
   const loaded: Partial<DeliveryOptions>[] = [];
 
-  for (const source of resolveConfigSources(explicitPaths)) {
+  for (const source of resolveConfigSources(explicitPaths, cwd, homeDir)) {
     if (!fs.existsSync(source.path)) {
       if (source.required) {
         throw new Error(`Config file not found: ${source.path}`);
@@ -93,6 +119,9 @@ export const loadConfig = (explicitPaths: string[] | undefined): DeliveryOptions
   const config = mergeConfigs(...loaded);
 
   const validationResult = validateConfig(config);
+  validationResult.warnings.forEach(({ property, message }) => {
+    console.warn(`\x1b[33m  ⚠ config: ${property}: ${message}\x1b[0m`);
+  });
   if (!validationResult.valid) {
     throw new Error(`Wrong config:\n${formatValidationErrors(validationResult.errors)}`);
   }

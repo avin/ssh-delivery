@@ -10,6 +10,110 @@ const PRIVATE_KEY_REGEX = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-
 
 export type ValidationError = { property: string; message: string; actual?: unknown };
 
+const TOP_LEVEL_KEYS = ['agent', 'allowPlainPassword', 'hostKeyCheck', 'uploadTuning', 'umask', 'servers', 'tasks'];
+const UPLOAD_TUNING_KEYS = ['readHighWaterMarkBytes', 'writeHighWaterMarkBytes'];
+const TASK_KEYS = ['name', 'before', 'after', 'src', 'dst'];
+const TASK_SRC_KEYS = ['path'];
+const TASK_DST_KEYS = ['server', 'path', 'umask'];
+const TASK_COMMANDS_KEYS = ['run'];
+// Настройки сервера ssh-delivery и ssh2. Остальные ключи сервера передаются в ssh2 как есть, поэтому для сервера
+// предупреждаем только о ключе, который отличается от известного регистром букв (hostfingerprint, userName)
+const SERVER_KEYS = [
+  'name',
+  'alias',
+  'via',
+  'hostFingerprint',
+  'hostKeyCheck',
+  'allowPlainPassword',
+  'umask',
+  'socksProxyHost',
+  'socksProxyPort',
+  'socksProxyUsername',
+  'socksProxyPassword',
+  'host',
+  'port',
+  'username',
+  'user',
+  'password',
+  'privateKey',
+  'passphrase',
+  'agent',
+  'agentForward',
+  'readyTimeout',
+  'keepaliveInterval',
+  'keepaliveCountMax',
+  'tryKeyboard',
+  'algorithms',
+  'authHandler',
+  'debug',
+  'forceIPv4',
+  'forceIPv6',
+  'hostHash',
+  'hostVerifier',
+  'ident',
+  'localAddress',
+  'localPort',
+  'localHostname',
+  'localUsername',
+  'sock',
+  'strictVendor',
+  'timeout',
+];
+
+/**
+ * Предупредить о неизвестных ключах: опечатка в имени настройки (например, umsak) иначе молча оставила бы значение
+ * по умолчанию. `strict: false` - предупреждать только об отличии от известного ключа регистром букв
+ */
+const checkKeys = (
+  value: unknown,
+  known: string[],
+  prefix: string,
+  warn: (property: string, actual: unknown, message: string) => void,
+  { strict = true } = {},
+) => {
+  if (!isObject(value)) {
+    return;
+  }
+  Object.keys(value).forEach((key) => {
+    if (known.includes(key)) {
+      return;
+    }
+    const similar = known.find((knownKey) => knownKey.toLowerCase() === key.toLowerCase());
+    const property = prefix ? `${prefix}.${key}` : key;
+    if (similar) {
+      warn(property, value[key], `unknown option, did you mean ${similar}? It is ignored`);
+    } else if (strict) {
+      warn(property, value[key], 'unknown option, it is ignored');
+    }
+  });
+};
+
+const checkUnknownKeys = (
+  config: Record<string, unknown>,
+  warn: (property: string, actual: unknown, message: string) => void,
+) => {
+  checkKeys(config, TOP_LEVEL_KEYS, '', warn);
+  checkKeys(config.uploadTuning, UPLOAD_TUNING_KEYS, 'uploadTuning', warn);
+  if (isObject(config.servers)) {
+    Object.entries(config.servers).forEach(([name, server]) => {
+      checkKeys(server, SERVER_KEYS, `servers.${name}`, warn, { strict: false });
+    });
+  }
+  if (isObject(config.tasks)) {
+    Object.entries(config.tasks).forEach(([name, task]) => {
+      const prefix = `tasks.${name}`;
+      checkKeys(task, TASK_KEYS, prefix, warn);
+      if (!isObject(task)) {
+        return;
+      }
+      checkKeys(task.src, TASK_SRC_KEYS, `${prefix}.src`, warn);
+      checkKeys(task.dst, TASK_DST_KEYS, `${prefix}.dst`, warn);
+      checkKeys(task.before, TASK_COMMANDS_KEYS, `${prefix}.before`, warn);
+      checkKeys(task.after, TASK_COMMANDS_KEYS, `${prefix}.after`, warn);
+    });
+  }
+};
+
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 const isNonEmptyString = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
@@ -17,13 +121,21 @@ const isPort = (value: unknown) => typeof value === 'number' && Number.isInteger
 const isUmask = (value: unknown) => value === undefined || (typeof value === 'string' && UMASK_REGEX.test(value));
 const UMASK_MESSAGE = "must be an octal string, e.g. '0000' or '022'";
 
+/**
+ * Копия объекта без ключей со значением null. Программа всегда понимала `via: null` и подобные значения как
+ * «не задано» (так пишут, например, чтобы отменить значение из другого конфига), и проверка ведёт себя так же
+ */
+const withoutNulls = <T>(value: T): T =>
+  isObject(value) ? (Object.fromEntries(Object.entries(value).filter(([, v]) => v !== null)) as unknown as T) : value;
+
 // revalidator не применяет `items` к объектам, поэтому серверы и задачи проверяем вручную
 const validateServers = (servers: unknown, push: (property: string, actual: unknown, message: string) => void) => {
   if (!isObject(servers)) {
     return;
   }
-  Object.entries(servers).forEach(([name, server]) => {
+  Object.entries(servers).forEach(([name, rawServer]) => {
     const prop = (key: string) => `servers.${name}.${key}`;
+    const server = withoutNulls(rawServer);
     if (!isObject(server)) {
       push(`servers.${name}`, server, 'must be an object');
       return;
@@ -104,12 +216,16 @@ const validateTasks = (tasks: unknown, push: (property: string, actual: unknown,
   if (!isObject(tasks)) {
     return;
   }
-  Object.entries(tasks).forEach(([name, task]) => {
+  Object.entries(tasks).forEach(([name, rawTask]) => {
     const prop = (key: string) => `tasks.${name}.${key}`;
-    if (!isObject(task)) {
-      push(`tasks.${name}`, task, 'must be an object');
+    if (!isObject(rawTask)) {
+      push(`tasks.${name}`, rawTask, 'must be an object');
       return;
     }
+    const task = withoutNulls(rawTask);
+    (['src', 'dst', 'before', 'after'] as const).forEach((key) => {
+      task[key] = withoutNulls(task[key]);
+    });
 
     if (!isObject(task.src)) {
       push(prop('src'), task.src, 'is required and must be an object');
@@ -152,7 +268,9 @@ const validateTasks = (tasks: unknown, push: (property: string, actual: unknown,
   });
 };
 
-export const validateConfig = (config: DeliveryOptions) => {
+export const validateConfig = (rawConfig: DeliveryOptions) => {
+  const config = withoutNulls(rawConfig);
+  config.uploadTuning = withoutNulls(config.uploadTuning);
   const result = revalidator.validate(config, {
     properties: {
       agent: {
@@ -212,9 +330,16 @@ export const validateConfig = (config: DeliveryOptions) => {
   validateServers(config.servers, push);
   validateTasks(config.tasks, push);
 
+  // Не делают конфиг неверным: лишние ключи раньше молча игнорировались, и на них могут полагаться
+  const warnings: ValidationError[] = [];
+  checkUnknownKeys(config as unknown as Record<string, unknown>, (property, actual, message) => {
+    warnings.push({ property, actual, message });
+  });
+
   return {
     valid: errors.length === 0,
     errors,
+    warnings,
   };
 };
 

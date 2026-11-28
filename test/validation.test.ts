@@ -134,3 +134,39 @@ test('privateKey must be key contents, not a path', () => {
   config.servers.web.privateKey = 'PuTTY-User-Key-File-3: ssh-ed25519\n...';
   assert.deepEqual(errorProperties(config), []);
 });
+
+test('a valid config has no warnings', () => {
+  assert.deepEqual(validateConfig(validConfig()).warnings, []);
+});
+
+test('typos in option names are warnings, not errors', () => {
+  const config = validConfig() as unknown as Record<string, unknown>;
+  config.umsak = '022';
+  const servers = config.servers as Record<string, Record<string, unknown>>;
+  servers.web.hostfingerprint = 'SHA256:x';
+  // Остальные ключи сервера передаются в ssh2: о них не предупреждаем
+  servers.web.someSsh2Option = 1;
+  const task = (config.tasks as Record<string, Record<string, Record<string, unknown>>>).deploy;
+  task.dst.unmask = '022';
+  task.befor = { run: 'x' } as never;
+
+  const result = validateConfig(config as unknown as DeliveryOptions);
+  assert.equal(result.valid, true);
+  assert.deepEqual(
+    result.warnings.map(({ property, message }) => `${property}: ${message}`),
+    [
+      'umsak: unknown option, it is ignored',
+      'servers.web.hostfingerprint: unknown option, did you mean hostFingerprint? It is ignored',
+      'tasks.deploy.befor: unknown option, it is ignored',
+      'tasks.deploy.dst.unmask: unknown option, it is ignored',
+    ],
+  );
+});
+
+test('null means "not set", as the program has always treated it', () => {
+  const config = validConfig() as unknown as { servers: Record<string, Record<string, unknown>> };
+  // Шлюз без шлюза перед ним и с SOCKS-прокси: так выглядят реальные конфиги
+  Object.assign(config.servers.gate, { via: null, socksProxyHost: '127.0.0.1', socksProxyPort: 1080, password: null });
+  Object.assign(config.servers.web, { socksProxyHost: undefined, socksProxyPort: undefined });
+  assert.deepEqual(errorProperties(config), []);
+});

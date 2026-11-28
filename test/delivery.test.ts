@@ -11,6 +11,7 @@ import { makeRandomFileName, shellQuote } from '../src/utils/string';
 import { randomBytes } from 'crypto';
 import { hasPosixShell, localTmpForRemote, startSshServer, TestSshServer } from './helpers/sshServer';
 import { startSocksServer } from './helpers/socksServer';
+import { utils } from 'ssh2';
 
 const posix = hasPosixShell();
 const node = JSON.stringify(process.execPath);
@@ -448,6 +449,59 @@ describe('end-to-end through an SSH gate', { skip: !posix && 'no POSIX shell wit
     };
     await new Delivery(options).run('deploy');
     assert.equal(fs.readFileSync(path.join(dst, '@scope', 'pkg.js'), 'utf8'), 'scoped');
+  });
+
+  test('the remote archive is created new and closed to other users before any data is written', async () => {
+    const src = makeSource();
+    const options = makeOptions({ srcPath: src, dstPath: path.join(workDir, 'dst-mode') });
+    options.servers = { web: { ...options.servers.web } };
+    delete options.servers.web.via;
+    const opensBefore = sshServer.sftpOpens.length;
+
+    await new Delivery(options).run('deploy');
+
+    const [first, ...rest] = sshServer.sftpOpens.slice(opensBefore);
+    const { OPEN_MODE } = utils.sftp;
+    assert.ok(first, 'the archive is opened over SFTP');
+    assert.ok(first.flags & OPEN_MODE.EXCL, 'the first open must fail if the file already exists');
+    assert.equal(first.mode, 0o600, 'permissions are set when the file is created, not after');
+    assert.ok(
+      rest.every((open) => open.filename === first.filename),
+      'data is written into the same file',
+    );
+  });
+
+  test('abort() while connecting through a SOCKS proxy stops the delivery', { timeout: 10000 }, async () => {
+    // Прокси отвечает на CONNECT не сразу: abort() приходит, пока подключение ждёт его
+    const socks = await startSocksServer({ delayMs: 3000 });
+    try {
+      const options = makeOptions({
+        srcPath: makeSource(),
+        dstPath: path.join(workDir, 'dst-socks-abort'),
+        gate: { socksProxyHost: '127.0.0.1', socksProxyPort: socks.port },
+      });
+      const delivery = new Delivery(options);
+      const running = delivery.run('deploy');
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await delivery.abort();
+      await assert.rejects(running, /Delivery aborted/);
+    } finally {
+      await socks.close();
+    }
+  });
+
+  test('abort() during the unpack step is reported as an abort', { timeout: 20000 }, async () => {
+    const src = makeSource();
+    const options = makeOptions({ srcPath: src, dstPath: path.join(workDir, 'dst-unpack-abort') });
+    const delivery = new Delivery(options);
+    // Прерываем, как только началась распаковка
+    const originalUnpack = delivery.unpackArchiveOnRemoteServer.bind(delivery);
+    delivery.unpackArchiveOnRemoteServer = (args) => {
+      const unpacking = originalUnpack(args);
+      void delivery.abort();
+      return unpacking;
+    };
+    await assert.rejects(delivery.run('deploy'), /^Error: Delivery aborted$/);
   });
 
   test('hostHash from the config does not break host key verification', async () => {

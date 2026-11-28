@@ -55,7 +55,8 @@ delivery <task> [-c <config file>]...
 | `<task>`         | Task name from the `tasks` section.                                                                                                                                        |
 | `-c`, `--config` | Path to a config file. Can be repeated: `-c servers.js -c tasks.js`. When set, the default config files in the current directory are not read. A missing file is an error. |
 
-Unknown options and more than one task name are errors.
+Each `-c` takes one file, so options and the task name can go in any order: `delivery -c servers.js deploy`. Unknown
+options and more than one task name are errors.
 
 Exit codes: `0` — success, `1` — error, `130` — interrupted with Ctrl+C, `143` — terminated with SIGTERM. When
 interrupted, the program closes the SSH connection and deletes the local temporary archive.
@@ -76,6 +77,11 @@ Default names, in reading order: `.deliveryrc`, `.deliveryrc.js`, `.deliveryrc.c
 All found files are deeply merged; a value from a later file overrides the same value from an earlier one. Arrays
 (for example `before.run`) are not merged: an array from a later file replaces the whole array. At least one file must
 exist.
+
+A config can also be an ES module compiled to CommonJS (`exports.default = {...}`). A value of `null` means the option
+is not set, the same as a missing key. Unknown option names (for example a typo such as `umsak`) are reported as
+warnings and ignored; for servers, only names that differ from a known option by letter case are reported, because
+other server options are passed to ssh2.
 
 This lets you describe servers once in `~/.deliveryrc.js` and keep only tasks in project configs:
 
@@ -342,8 +348,9 @@ error. For servers after the first one, the connection already goes through the 
 2. The contents of `src.path` are packed into a temporary `.tgz` archive in the temporary directory of the OS. An
    empty source directory is an error, reported before connecting to the server.
 3. The program connects to the destination server (through the chain, if `via` is set).
-4. The archive is uploaded over SFTP to `/tmp` on the server under a random name. If the upload fails, the partial
-   archive is deleted from the server.
+4. The archive is uploaded over SFTP to `/tmp` on the server under a random name. The file is created new, with
+   permissions `0600` set at creation, before any data is written. If the upload fails, the partial archive is deleted
+   from the server.
 5. On the server, with the `dst.umask` umask, the archive is unpacked into a temporary directory, its contents are
    copied into `dst.path`, and the contents of `dst.path` are listed. The temporary files on the server are deleted
    whether the step succeeds or fails. If any command of this step fails, the task fails.

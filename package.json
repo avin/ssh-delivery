@@ -17,7 +17,7 @@
     "start": "ts-node ./src/cli.ts",
     "typecheck": "tsc --noEmit -p tsconfig.eslint.json",
     "lint": "eslint src test --ext .ts",
-    "test": "node --require ts-node/register --test test/validation.test.ts test/config.test.ts test/connection.test.ts test/delivery.test.ts",
+    "test": "node --require ts-node/register --test test/validation.test.ts test/config.test.ts test/connection.test.ts test/delivery.test.ts test/cli.test.ts",
     "prepublishOnly": "npm run typecheck && npm run lint && npm test && npm run build",
     "format": "prettier --write \"**/*.{js,ts,md,cjs}\" -c",
     "prepare": "husky"

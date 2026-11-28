@@ -25,11 +25,15 @@ export const localTmpForRemote = () => {
   return spawnSync('cygpath', ['-w', '/tmp'], { encoding: 'utf8' }).stdout.trim();
 };
 
+// Запрос SFTP OPEN: флаги (utils.sftp.OPEN_MODE) и права, переданные при создании файла
+export type SftpOpen = { filename: string; flags: number; mode?: number };
+
 export type TestSshServer = {
   port: number;
   fingerprint: string;
   close: () => Promise<void>;
   execCommands: string[];
+  sftpOpens: SftpOpen[];
 };
 
 /**
@@ -55,6 +59,7 @@ export const startSshServer = async (
   const fingerprint = fingerprintOf(parsed.getPublicSSH());
   const remoteTmp = localTmpForRemote();
   const execCommands: string[] = [];
+  const sftpOpens: SftpOpen[] = [];
   // Клиенты нужны, чтобы закрыть сервер, не дожидаясь их отключения
   const clients = new Set<Connection>();
 
@@ -120,13 +125,16 @@ export const startSshServer = async (
           };
           const fromHandle = (handle: Buffer) => handles.get(handle.readUInt32BE(0));
 
-          sftp.on('OPEN', (reqId, filename, flags) => {
+          sftp.on('OPEN', (reqId, filename, flags, attrs) => {
+            const mode = (attrs as { mode?: number } | undefined)?.mode;
+            sftpOpens.push({ filename, flags, mode });
             if (!(flags & OPEN_MODE.WRITE)) {
               sftp.status(reqId, STATUS_CODE.OP_UNSUPPORTED);
               return;
             }
             try {
-              sftp.handle(reqId, toHandle(fs.openSync(mapPath(filename), 'w')));
+              const flag = flags & OPEN_MODE.EXCL ? 'wx' : 'w';
+              sftp.handle(reqId, toHandle(fs.openSync(mapPath(filename), flag, mode ?? 0o666)));
             } catch {
               sftp.status(reqId, STATUS_CODE.FAILURE);
             }
@@ -174,6 +182,7 @@ export const startSshServer = async (
     port,
     fingerprint,
     execCommands,
+    sftpOpens,
     close: () =>
       new Promise<void>((resolve) => {
         clients.forEach((client) => client.end());
