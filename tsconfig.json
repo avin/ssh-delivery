@@ -48,7 +48,8 @@
     "typeRoots": ["node_modules/@types", "src/types"],
     // "types": [],
     // "allowSyntheticDefaultImports": true,
-    "esModuleInterop": true
+    "esModuleInterop": true,
+    "skipLibCheck": true
     // "preserveSymlinks": true,
 
     /* Source Map Options */

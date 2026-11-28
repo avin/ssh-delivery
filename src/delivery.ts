@@ -294,26 +294,18 @@ export class Delivery {
 
     // TODO проверить если srcPath это файл
 
-    const result = await new Promise<string>((resolve, reject) => {
-      tar.c(
-        {
-          gzip: true,
-          file: archivePath,
-          cwd: srcPath,
-        },
-        fs.readdirSync(srcPath),
-        (err) => {
-          if (err) {
-            return reject(err);
-          }
-          return resolve(archivePath);
-        },
-      );
-    });
+    await tar.c(
+      {
+        gzip: true,
+        file: archivePath,
+        cwd: srcPath,
+      },
+      fs.readdirSync(srcPath),
+    );
 
     process.stdout.write('DONE\n');
 
-    return result;
+    return archivePath;
   }
 
   /**

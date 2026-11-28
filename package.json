@@ -8,6 +8,9 @@
     "delivery": "./dist/cli.js"
   },
   "types": "./dist/index.d.ts",
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "build": "tsc",
     "start": "ts-node ./src/cli.ts",
@@ -28,12 +31,11 @@
     "upload"
   ],
   "devDependencies": {
-    "@types/node": "^17.0.42",
-    "@types/ssh2": "^0.5.52",
-    "@types/tar": "^6.1.1",
-    "@types/yargs": "^17.0.10",
     "@types/lodash": "^4.14.182",
+    "@types/node": "^18.19.130",
     "@types/revalidator": "^0.3.8",
+    "@types/ssh2": "^0.5.52",
+    "@types/yargs": "^17.0.10",
     "@typescript-eslint/eslint-plugin": "^5.27.1",
     "@typescript-eslint/parser": "^5.27.1",
     "eslint": "^8.17.0",
@@ -42,11 +44,11 @@
     "typescript": "^4.7.3"
   },
   "dependencies": {
-    "lodash": "^4.17.21",
+    "lodash": "^4.18.1",
     "revalidator": "^0.3.1",
+    "socks": "^2.8.0",
     "ssh2": "^1.16.0",
-    "tar": "^6.1.11",
-    "yargs": "^17.5.1",
-    "socks": "^2.8.0"
+    "tar": "^7.5.24",
+    "yargs": "^17.5.1"
   }
 }

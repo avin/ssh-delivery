@@ -5,6 +5,8 @@ through a chain of gateway servers.
 
 ## Installation
 
+Requires Node.js 18 or later.
+
 ```sh
 npm install -g ssh-delivery
 ```
