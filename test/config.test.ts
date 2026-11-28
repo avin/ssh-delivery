@@ -118,3 +118,21 @@ test('loadConfig rejects a config that does not export an object', () => {
     assert.throws(() => loadConfig([configPath], { homeDir: path.dirname(configPath) }), /must export an object/);
   });
 });
+
+test('loadConfig: null removes a server or a task defined in another config', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-delivery-test-'));
+  try {
+    fs.writeFileSync(
+      path.join(dir, '.deliveryrc.js'),
+      `module.exports = { servers: { old: { host: 'o', username: 'u' }, web: { host: 'h', username: 'u' } }, ` +
+        `tasks: { legacy: { src: { path: '.' }, dst: { server: 'old', path: '/x' } } } };`,
+    );
+    const project = path.join(dir, 'project.js');
+    fs.writeFileSync(project, `module.exports = { servers: { old: null }, tasks: { legacy: null } };`);
+    const config = loadConfig([project], { homeDir: dir });
+    assert.deepEqual(Object.keys(config.servers), ['web']);
+    assert.deepEqual(Object.keys(config.tasks), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

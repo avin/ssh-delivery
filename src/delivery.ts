@@ -16,6 +16,7 @@ import * as tar from 'tar';
 import { makeRandomFileName, shellQuote } from './utils/string';
 import { ChildProcess, spawn } from 'child_process';
 import { UMASK_REGEX } from './validation';
+import { dropNullEntries } from './config';
 
 // Исторический дефолт: файлы доступны на запись всем, на это полагаются развёртывания с несколькими пользователями.
 // Ужесточить можно через umask в корне конфига, у сервера или dst.umask задачи (например, '022')
@@ -196,15 +197,26 @@ const removeRemoteFile = (sshConnection: Client, remotePath: string, timeoutMs =
 // disconnect закрывает все подключения цепочки, в том числе ещё ждущее SOCKS-прокси (client.end() на нём ничего не делает)
 type ActiveConnection = { disconnect: () => void };
 
+// Архив на сервере, за удаление которого отвечает доставка (до того, как его заберёт скрипт распаковки)
+type RemoteArchive = { connection: Client; path: string };
+
+// Сколько abort() ждёт удаления архива на сервере, прежде чем закрыть соединение
+const ABORT_REMOTE_CLEANUP_TIMEOUT_MS = 3000;
+
 export class Delivery {
   private options!: DeliveryOptions;
   private activeUploadArchivePath: string | null = null;
   private activeConnection: ActiveConnection | null = null;
   private activeChildProcess: ChildProcess | null = null;
+  private activeRemoteArchive: RemoteArchive | null = null;
+  // Удаление архива на сервере, начатое abort(): соединение нельзя закрыть, пока оно идёт
+  private abortRemoteCleanup: Promise<void> = Promise.resolve();
   private aborted = false;
   private running = false;
 
   constructor(options: DeliveryOptions) {
+    // Сервер или задача со значением null не заданы (при вызове из библиотеки конфиг мог не пройти loadConfig)
+    dropNullEntries(options);
     Object.keys(options.servers).forEach((key) => {
       options.servers[key].name = key;
       options.servers[key].port ||= 22;
@@ -271,15 +283,29 @@ export class Delivery {
   }
 
   /**
-   * Прервать выполнение: остановить локальную команду, закрыть подключение, удалить временный архив
+   * Прервать выполнение: остановить локальную команду, удалить временные архивы, закрыть подключение
    */
   async abort() {
     this.aborted = true;
     if (this.activeChildProcess) {
       killProcessTree(this.activeChildProcess);
     }
+    const removingLocal = this.cleanupUploadArchive({ forget: !this.running });
+    // Ошибку получит await ниже; без обработчика она считалась бы необработанной, пока идёт удаление на сервере
+    removingLocal.catch(() => undefined);
+    // Недогруженный архив остался бы в /tmp сервера: удаляем его по ещё открытому соединению, затем закрываем его
+    const remoteArchive = this.activeRemoteArchive;
+    this.activeRemoteArchive = null;
+    if (remoteArchive) {
+      this.abortRemoteCleanup = removeRemoteFile(
+        remoteArchive.connection,
+        remoteArchive.path,
+        ABORT_REMOTE_CLEANUP_TIMEOUT_MS,
+      );
+      await this.abortRemoteCleanup;
+    }
     this.closeSshConnection();
-    await this.cleanupUploadArchive({ forget: !this.running });
+    await removingLocal;
   }
 
   /**
@@ -307,6 +333,7 @@ export class Delivery {
 
   private async runTask(taskName: string) {
     this.aborted = false;
+    this.abortRemoteCleanup = Promise.resolve();
 
     const taskOptions = ownValue(this.options.tasks, taskName);
     if (!taskOptions) {
@@ -340,14 +367,18 @@ export class Delivery {
       this.throwIfAborted();
       // Имя на сервере независимо от локального: при доставке на localhost это иначе был бы один и тот же файл
       const remoteArchivePath = path.posix.join(REMOTE_TMP_DIR, `${makeRandomFileName()}.tgz`);
-      await this.uploadFile({
-        sshConnection: dstSshConnection,
-        srcPath: uploadingArchivePath,
-        dstPath: remoteArchivePath,
-        uploadTuning: this.options.uploadTuning,
-      });
-      this.throwIfAborted();
+      // С этого момента abort() удалит архив на сервере, если он прервёт загрузку или распаковку
+      this.activeRemoteArchive = { connection: dstSshConnection, path: remoteArchivePath };
+      let uploaded = false;
       try {
+        await this.uploadFile({
+          sshConnection: dstSshConnection,
+          srcPath: uploadingArchivePath,
+          dstPath: remoteArchivePath,
+          uploadTuning: this.options.uploadTuning,
+        });
+        uploaded = true;
+        this.throwIfAborted();
         await this.unpackArchiveOnRemoteServer({
           sshConnection: dstSshConnection,
           archivePath: remoteArchivePath,
@@ -358,13 +389,17 @@ export class Delivery {
         });
       } catch (error) {
         // Если скрипт распаковки не запустился (например, учётная запись ограничена SFTP), его очистка не сработала
-        // и архив остался бы в /tmp сервера
-        if (!this.aborted) {
+        // и архив остался бы в /tmp сервера. Недогруженный архив uploadFile удаляет сам, при прерывании - abort()
+        if (uploaded && !this.aborted) {
           await removeRemoteFile(dstSshConnection, remoteArchivePath);
         }
         throw error;
+      } finally {
+        this.activeRemoteArchive = null;
       }
     } finally {
+      // abort() удаляет архив на сервере по этому же соединению: закрываем его только после этого
+      await this.abortRemoteCleanup;
       // Сначала соединение: ошибка удаления архива не должна оставить его открытым (процесс не завершился бы)
       this.closeSshConnection();
       // Ошибка удаления не должна подменять ошибку доставки, а после успешной доставки - превращать её в сбой
@@ -572,7 +607,8 @@ export class Delivery {
         // Архив может содержать секреты сборки: в общем временном каталоге он доступен только владельцу
         mode: 0o600,
         cwd,
-        portable: true,
+        // Без portable: он урезает права файлов в архиве до 0644/0755, и umask 0000 на сервере не дал бы
+        // файлов, доступных на запись всем. Владелец из архива не важен: cp на сервере создаёт файлы заново
         filter: (entryPath) => path.resolve(cwd, entryPath) !== archivePath,
       },
       // Префикс ./ обязателен: имя, начинающееся с @ (например, каталог @scope), node-tar принял бы

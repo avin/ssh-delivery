@@ -132,6 +132,13 @@ export const startSshServer = async (
             return buf;
           };
           const fromHandle = (handle: Buffer) => handles.get(handle.readUInt32BE(0));
+          // Как sftp-server: при обрыве сессии открытые файлы закрываются (в Windows иначе не удалить файл)
+          const closeAll = () => {
+            handles.forEach((fd) => fs.closeSync(fd));
+            handles.clear();
+          };
+          sftp.on('end', closeAll);
+          sftp.on('close', closeAll);
 
           sftp.on('OPEN', (reqId, filename, flags, attrs) => {
             const mode = (attrs as { mode?: number } | undefined)?.mode;

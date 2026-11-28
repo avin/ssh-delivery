@@ -267,13 +267,14 @@ export const connectClient = (
     return disconnect;
   }
 
+  const { socks } = prepared;
   SocksClient.createConnection({
     proxy: {
-      host: prepared.socks.host,
-      port: prepared.socks.port,
+      host: socks.host,
+      port: socks.port,
       type: 5,
-      userId: prepared.socks.username,
-      password: prepared.socks.password,
+      userId: socks.username,
+      password: socks.password,
     },
     command: 'connect',
     destination: target,
@@ -288,7 +289,9 @@ export const connectClient = (
     })
     .catch((error: Error) => {
       if (!cancelled) {
-        client.emit('error', error);
+        // Ошибки socks («Socket closed», «Proxy connection timed out») не называют прокси: без адреса их
+        // приняли бы за сбой самого сервера
+        client.emit('error', new Error(`SOCKS5 proxy ${socks.host}:${socks.port}: ${error.message}`));
       }
     });
   return disconnect;

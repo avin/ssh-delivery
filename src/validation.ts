@@ -271,6 +271,9 @@ const validateTasks = (tasks: unknown, push: (property: string, actual: unknown,
 export const validateConfig = (rawConfig: DeliveryOptions) => {
   const config = withoutNulls(rawConfig);
   config.uploadTuning = withoutNulls(config.uploadTuning);
+  // Сервер или задача со значением null не заданы (loadConfig их убирает), это не ошибка
+  config.servers = withoutNulls(config.servers);
+  config.tasks = withoutNulls(config.tasks);
   const result = revalidator.validate(config, {
     properties: {
       agent: {

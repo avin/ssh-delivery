@@ -170,3 +170,10 @@ test('null means "not set", as the program has always treated it', () => {
   Object.assign(config.servers.web, { socksProxyHost: undefined, socksProxyPort: undefined });
   assert.deepEqual(errorProperties(config), []);
 });
+
+test('a server or a task set to null is not set, not an invalid entry', () => {
+  const config = validConfig() as unknown as Record<string, Record<string, unknown>>;
+  config.servers.old = null;
+  config.tasks.legacy = null;
+  assert.deepEqual(errorProperties(config), []);
+});

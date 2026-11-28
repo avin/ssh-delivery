@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { createHash } from 'crypto';
+import * as net from 'net';
 import {
   connectClient,
   DEFAULT_KEEPALIVE_INTERVAL,
@@ -157,6 +158,27 @@ test('connectClient: disconnect cancels a connection still waiting for the SOCKS
     await socks.close();
     await sshServer.close();
   }
+});
+
+test('connectClient: a SOCKS proxy failure names the proxy', async () => {
+  // Свободный порт, на котором никто не слушает
+  const port = await new Promise<number>((resolve) => {
+    const probe = net.createServer().listen(0, '127.0.0.1', () => {
+      const { port: freePort } = probe.address() as net.AddressInfo;
+      probe.close(() => resolve(freePort));
+    });
+  });
+  const prepared = prepareConnection(
+    server({ socksProxyHost: '127.0.0.1', socksProxyPort: port, hostFingerprint: `SHA256:${'A'.repeat(43)}` }),
+    {},
+    () => undefined,
+  );
+  const client = new Client();
+  const error = await new Promise<Error>((resolve) => {
+    client.once('error', resolve);
+    connectClient(client, prepared, { host: 'example.com', port: 22 });
+  });
+  assert.match(error.message, new RegExp(`^SOCKS5 proxy 127\\.0\\.0\\.1:${port}: `));
 });
 
 test('withGateUsername falls back to the local user only when no username or user is set', () => {

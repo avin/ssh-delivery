@@ -59,7 +59,8 @@ Each `-c` takes one file, so options and the task name can go in any order: `del
 options and more than one task name are errors.
 
 Exit codes: `0` — success, `1` — error, `130` — interrupted with Ctrl+C, `143` — terminated with SIGTERM. When
-interrupted, the program closes the SSH connection and deletes the local temporary archive.
+interrupted, the program deletes the partially uploaded archive on the server, closes the SSH connection and deletes
+the local temporary archive.
 
 ## Config files
 
@@ -79,7 +80,8 @@ All found files are deeply merged; a value from a later file overrides the same 
 exist.
 
 A config can also be an ES module compiled to CommonJS (`exports.default = {...}`). A value of `null` means the option
-is not set, the same as a missing key. Unknown option names (for example a typo such as `umsak`) are reported as
+is not set, the same as a missing key; `servers.<name>: null` or `tasks.<name>: null` removes a server or a task
+defined in an earlier file. Unknown option names (for example a typo such as `umsak`) are reported as
 warnings and ignored; for servers, only names that differ from a known option by letter case are reported, because
 other server options are passed to ssh2.
 
@@ -359,12 +361,12 @@ error. For servers after the first one, the connection already goes through the 
    copied into `dst.path`, and the contents of `dst.path` are listed. The temporary files on the server are deleted
    whether the step succeeds or fails; if the server does not run the unpack command at all, the archive is deleted
    over SFTP. If any command of this step fails, the task fails.
-6. The local archive is deleted, the connection is closed.
+6. The connection is closed, the local archive is deleted.
 7. Commands from `after.run` run locally.
 
 All files are copied, including hidden ones (names starting with `.`). Files in `dst.path` are overwritten by files
-with the same names. Files that exist in `dst.path` but not in `src.path` are kept. New files get permissions from
-`dst.umask`; permissions of existing files are not changed.
+with the same names. Files that exist in `dst.path` but not in `src.path` are kept. New files get the permissions of
+the local files limited by `dst.umask`; permissions of existing files are not changed.
 
 The temporary archives (local and on the server) and the temporary directory the archive is unpacked into are
 accessible only to their owner, whatever `dst.umask` is: other users of the server can neither read the files while
@@ -376,15 +378,18 @@ the login shell of the user (bash, zsh, fish, csh) does not matter.
 
 ## File permissions
 
-Files and directories created on the server get permissions from the umask, chosen by the first rule that is set:
+Files and directories created on the server get the permissions of the local files, limited by the umask. The umask
+is chosen by the first rule that is set:
 
 1. `dst.umask` of the task.
 2. `umask` of the destination server.
 3. Top-level `umask`.
 4. `'0000'`.
 
-With the default `'0000'` everyone on the server can read and overwrite the uploaded files, so other users can update
-them later. To allow writing only to the owner, set `'022'`; to keep write access for the group, set `'002'`:
+With the default `'0000'` the permissions of the local files are kept as is. Files uploaded from Windows have
+permissions `0666` (directories `0777`), so everyone on the server can read and overwrite them, and other users can
+update them later. On Linux and macOS files usually have `0644`; to make them writable by everyone, `chmod` them
+before the upload. Directories from `dst.path` that do not exist yet are created with `0777` minus the umask. To allow writing only to the owner, set `'022'`; to keep write access for the group, set `'002'`:
 
 ```js
 module.exports = {

@@ -198,6 +198,13 @@ describe('Delivery', () => {
     await assert.rejects(new Delivery(baseOptions()).run('nope'), /Unknown task "nope". Available tasks: deploy/);
   });
 
+  test('a task or a server set to null is not set', async () => {
+    const options = baseOptions();
+    (options.tasks as Record<string, unknown>).legacy = null;
+    (options.servers as Record<string, unknown>).old = null;
+    await assert.rejects(new Delivery(options).run('legacy'), /Unknown task "legacy". Available tasks: deploy$/);
+  });
+
   test('names of Object.prototype members are not tasks or servers', async () => {
     await assert.rejects(new Delivery(baseOptions()).run('constructor'), /Unknown task "constructor"/);
     const dstToString = baseOptions({ dst: { server: 'toString', path: '/x' } });
@@ -258,6 +265,30 @@ describe('Delivery', () => {
       const entries: string[] = [];
       await tar.t({ file: archive, onReadEntry: (entry) => entries.push(entry.path) } as tar.TarOptionsWithAliasesFile);
       assert.deepEqual(entries.sort(), ['./@file', './@scope/', './@scope/pkg/', './@scope/pkg/index.js']);
+    } finally {
+      await delivery.abort();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('prepareUploadArchive keeps permissions of local files, so umask 0000 can leave them writable', async () => {
+    const dir = makeTmpDir();
+    const file = path.join(dir, 'shared.txt');
+    fs.writeFileSync(file, 'x');
+    // В Windows chmod меняет только флаг «только чтение», права файла и так 0666
+    fs.chmodSync(file, 0o666);
+    const delivery = new Delivery(baseOptions());
+    try {
+      const archive = await delivery.prepareUploadArchive({ ...baseOptions().tasks.deploy, src: { path: dir } });
+      const modes: Record<string, number | undefined> = {};
+      await tar.t({
+        file: archive,
+        onReadEntry: (entry) => {
+          modes[entry.path] = entry.mode;
+        },
+      } as tar.TarOptionsWithAliasesFile);
+      assert.equal(modes['./shared.txt'], fs.statSync(file).mode & 0o7777);
+      assert.equal(modes['./shared.txt'], 0o666);
     } finally {
       await delivery.abort();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -555,6 +586,34 @@ describe('end-to-end through an SSH gate', { skip: !posix && 'no POSIX shell wit
       return unpacking;
     };
     await assert.rejects(delivery.run('deploy'), /^Error: Delivery aborted$/);
+  });
+
+  test('abort() during the upload removes the partial archive on the server', { timeout: 20000 }, async () => {
+    const src = makeSource();
+    // Несжимаемые данные: загрузка идёт заметное время
+    fs.writeFileSync(path.join(src, 'random.bin'), randomBytes(16 * 1024 * 1024));
+    const options = makeOptions({ srcPath: src, dstPath: path.join(workDir, 'dst-upload-abort') });
+    const delivery = new Delivery(options);
+    const remoteBefore = listArchives(remoteTmp);
+    const opensBefore = sshServer.sftpOpens.length;
+    let aborting: Promise<void> | undefined;
+    // Прерываем, как только архив создан на сервере
+    const originalUpload = delivery.uploadFile.bind(delivery);
+    delivery.uploadFile = (args) => {
+      const uploading = originalUpload(args);
+      const timer = setInterval(() => {
+        if (sshServer.sftpOpens.length > opensBefore) {
+          clearInterval(timer);
+          aborting = delivery.abort();
+        }
+      }, 1);
+      return uploading.finally(() => clearInterval(timer));
+    };
+
+    await assert.rejects(delivery.run('deploy'), /^Error: Delivery aborted$/);
+    assert.ok(aborting, 'abort() was called during the upload');
+    await aborting;
+    assert.deepEqual(listArchives(remoteTmp), remoteBefore, 'the partial archive is removed from the server');
   });
 
   test('hostHash from the config does not break host key verification', async () => {

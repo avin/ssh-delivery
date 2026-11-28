@@ -34,6 +34,25 @@ export const mergeConfigs = (...configs: Partial<DeliveryOptions>[]): DeliveryOp
     { servers: {}, tasks: {} },
   );
 
+/**
+ * Убрать серверы и задачи со значением null: null значит «не задано», так в конфиге проекта отменяют сервер
+ * или задачу из ~/.deliveryrc.js
+ */
+export const dropNullEntries = (config: DeliveryOptions): DeliveryOptions => {
+  (['servers', 'tasks'] as const).forEach((section) => {
+    const entries = config[section] as Record<string, unknown> | null | undefined;
+    if (typeof entries !== 'object' || entries === null) {
+      return;
+    }
+    Object.keys(entries).forEach((name) => {
+      if (entries[name] === null) {
+        delete entries[name];
+      }
+    });
+  });
+  return config;
+};
+
 type ConfigSource = { path: string; required: boolean };
 
 /**
@@ -116,7 +135,7 @@ export const loadConfig = (
     throw new Error('Config not found');
   }
 
-  const config = mergeConfigs(...loaded);
+  const config = dropNullEntries(mergeConfigs(...loaded));
 
   const validationResult = validateConfig(config);
   validationResult.warnings.forEach(({ property, message }) => {
