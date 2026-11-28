@@ -16,8 +16,9 @@ import {
 import { DeliveryOptions, ServerOptions, TaskOptions } from '../src/types';
 import { makeRandomFileName, shellQuote } from '../src/utils/string';
 import { randomBytes } from 'crypto';
-import { hasPosixShell, localTmpForRemote, startSshServer, TestSshServer } from './helpers/sshServer';
+import { ExecFailure, hasPosixShell, localTmpForRemote, startSshServer, TestSshServer } from './helpers/sshServer';
 import { startSocksServer } from './helpers/socksServer';
+import { missingAgentPath, startSshAgent } from './helpers/sshAgent';
 import { utils } from 'ssh2';
 
 const posix = hasPosixShell();
@@ -370,11 +371,16 @@ describe('end-to-end through an SSH gate', { skip: !posix && 'no POSIX shell wit
   let workDir: string;
   const remoteTmp = localTmpForRemote();
   const credentials = { username: 'deployer', password: 'secret' };
+  // Ключ, который сервер знает, тот же ключ под паролем, и ключ, которого сервер не знает
+  const clientKey = utils.generateKeyPairSync('ed25519');
+  const passphrase = 'key secret';
+  const encryptedKey = utils.generateKeyPairSync('ed25519', { passphrase, cipher: 'aes256-cbc', rounds: 16 });
+  const unknownKey = utils.generateKeyPairSync('ed25519');
   // Путь, понятный sh (на Windows - C:/... для Git Bash)
   const shPath = (p: string) => p.replace(/\\/g, '/');
 
   before(async () => {
-    sshServer = await startSshServer(credentials);
+    sshServer = await startSshServer(credentials, { authorizedKeys: [clientKey.public, encryptedKey.public] });
     workDir = makeTmpDir();
   });
 
@@ -672,6 +678,226 @@ describe('end-to-end through an SSH gate', { skip: !posix && 'no POSIX shell wit
     assert.ok(fs.existsSync(path.join(dst, 'index.html')));
     assert.ok(warnings.some((w) => w.includes('Could not delete the temporary archive: EBUSY')));
     assert.equal((delivery as unknown as { activeConnection: unknown }).activeConnection, null);
+  });
+
+  // Шлюз и целевой сервер входят без пароля: способ входа задаёт тест
+  const passwordlessOptions = (dstName: string, auth: Partial<ServerOptions> = {}) => {
+    const options = makeOptions({ srcPath: makeSource(), dstPath: path.join(workDir, dstName) });
+    Object.values(options.servers).forEach((server) => {
+      delete server.password;
+      Object.assign(server, auth);
+    });
+    return options;
+  };
+
+  // Сервер с особым поведением, к которому доставка идёт напрямую, без шлюза
+  const withDirectServer = async (
+    serverOptions: Parameters<typeof startSshServer>[1],
+    dstName: string,
+    check: (options: DeliveryOptions) => Promise<void>,
+  ) => {
+    const special = await startSshServer(credentials, serverOptions);
+    try {
+      const options = makeOptions({ srcPath: makeSource(), dstPath: path.join(workDir, dstName) });
+      options.servers = {
+        web: { ...options.servers.web, port: special.port, hostFingerprint: special.fingerprint },
+      };
+      delete options.servers.web.via;
+      await check(options);
+    } finally {
+      await special.close();
+    }
+  };
+
+  test('delivers through the gate with privateKey, an encrypted key with its passphrase', async () => {
+    const options = passwordlessOptions('dst-private-key');
+    options.servers.gate.privateKey = clientKey.private;
+    options.servers.web.privateKey = Buffer.from(encryptedKey.private);
+    options.servers.web.passphrase = passphrase;
+    await new Delivery(options).run('deploy');
+    assert.ok(fs.existsSync(path.join(workDir, 'dst-private-key', 'index.html')));
+  });
+
+  test('a privateKey the server does not accept is reported as rejected', async () => {
+    const options = passwordlessOptions('dst-private-key-unknown', { privateKey: unknownKey.private });
+    await assert.rejects(
+      new Delivery(options).run('deploy'),
+      /Authentication failed on server "gate"[\s\S]*the server rejected privateKey/,
+    );
+  });
+
+  describe('SSH agent', () => {
+    let savedAuthSock: string | undefined;
+    before(() => {
+      savedAuthSock = process.env.SSH_AUTH_SOCK;
+    });
+    after(() => {
+      if (savedAuthSock === undefined) {
+        delete process.env.SSH_AUTH_SOCK;
+      } else {
+        process.env.SSH_AUTH_SOCK = savedAuthSock;
+      }
+    });
+
+    test('with no password, privateKey or agent in the config, the agent from SSH_AUTH_SOCK is used', async () => {
+      const agent = await startSshAgent([unknownKey.private, clientKey.private]);
+      try {
+        process.env.SSH_AUTH_SOCK = agent.path;
+        await new Delivery(passwordlessOptions('dst-agent')).run('deploy');
+        assert.ok(fs.existsSync(path.join(workDir, 'dst-agent', 'index.html')));
+      } finally {
+        await agent.close();
+      }
+    });
+
+    test('agent from the config: the server rejected all its keys', async () => {
+      const agent = await startSshAgent([unknownKey.private]);
+      try {
+        const options = passwordlessOptions('dst-agent-rejected');
+        options.agent = agent.path;
+        await assert.rejects(
+          new Delivery(options).run('deploy'),
+          /Authentication failed on server "gate"[\s\S]*rejected all 1 key\(s\) from SSH agent[\s\S]*user "deployer"/,
+        );
+      } finally {
+        await agent.close();
+      }
+    });
+
+    test('an agent without keys is reported', async () => {
+      const agent = await startSshAgent([]);
+      try {
+        const options = passwordlessOptions('dst-agent-empty', { agent: agent.path });
+        await assert.rejects(new Delivery(options).run('deploy'), /SSH agent at .+ has no keys/);
+      } finally {
+        await agent.close();
+      }
+    });
+
+    test('an agent that is not running is reported', async () => {
+      const agentPath = missingAgentPath();
+      const options = passwordlessOptions('dst-agent-missing', { agent: agentPath });
+      await assert.rejects(new Delivery(options).run('deploy'), (error: Error) =>
+        error.message.includes(`SSH agent is not available at ${agentPath}`),
+      );
+    });
+  });
+
+  // Команда, которая копирует файл: так before.run и after.run оставляют след, по которому виден их порядок
+  const copyCommand = (from: string, to: string) =>
+    `${node} -e "require('fs').copyFileSync(process.argv[1], process.argv[2])" ` +
+    `${JSON.stringify(from)} ${JSON.stringify(to)}`;
+
+  test('before.run runs before the archive is made, after.run after the files are unpacked', async () => {
+    const src = makeSource();
+    const dst = path.join(workDir, 'dst-before-after');
+    const marker = path.join(workDir, 'after-saw.html');
+    const options = makeOptions({ srcPath: src, dstPath: dst });
+    options.tasks.deploy.before = { run: [copyCommand(path.join(src, 'index.html'), path.join(src, 'built.html'))] };
+    options.tasks.deploy.after = { run: [copyCommand(path.join(dst, 'built.html'), marker)] };
+
+    await new Delivery(options).run('deploy');
+
+    assert.equal(fs.readFileSync(path.join(dst, 'built.html'), 'utf8'), '<h1>hi</h1>', 'before.run output is uploaded');
+    assert.equal(fs.readFileSync(marker, 'utf8'), '<h1>hi</h1>', 'after.run sees the delivered files');
+  });
+
+  test('after.run does not run when the delivery fails', async () => {
+    const src = makeSource();
+    const dst = path.join(workDir, 'dst-after-skipped');
+    fs.writeFileSync(dst, '');
+    const marker = path.join(workDir, 'after-ran.html');
+    const options = makeOptions({ srcPath: src, dstPath: dst });
+    options.tasks.deploy.after = { run: copyCommand(path.join(src, 'index.html'), marker) };
+    await assert.rejects(new Delivery(options).run('deploy'), /Unpacking the archive on the server failed/);
+    assert.equal(fs.existsSync(marker), false);
+  });
+
+  test('a failing after.run fails the task, the files stay delivered', async () => {
+    const dst = path.join(workDir, 'dst-after-fails');
+    const options = makeOptions({ srcPath: makeSource(), dstPath: dst });
+    options.tasks.deploy.after = { run: `${node} -e "process.exit(4)"` };
+    await assert.rejects(new Delivery(options).run('deploy'), /Command ".*" failed with exit code 4/);
+    assert.ok(fs.existsSync(path.join(dst, 'index.html')));
+  });
+
+  test('uploadTuning sets the SFTP chunk size', async () => {
+    const largestChunk = async (uploadTuning: DeliveryOptions['uploadTuning'], dstName: string) => {
+      const src = makeSource();
+      // Несжимаемые данные: архив заведомо больше нескольких блоков
+      fs.writeFileSync(path.join(src, 'random.bin'), randomBytes(128 * 1024));
+      const options = makeOptions({ srcPath: src, dstPath: path.join(workDir, dstName) });
+      options.uploadTuning = uploadTuning;
+      const writesBefore = sshServer.sftpWriteSizes.length;
+      await new Delivery(options).run('deploy');
+      assert.ok(fs.existsSync(path.join(workDir, dstName, 'random.bin')));
+      return Math.max(...sshServer.sftpWriteSizes.slice(writesBefore));
+    };
+
+    // Без настройки блок ограничен только размером пакета SFTP (чуть меньше 32 КБ)
+    assert.ok((await largestChunk(undefined, 'dst-tuning-default')) > 4096);
+    assert.equal(await largestChunk({ writeHighWaterMarkBytes: 1024 }, 'dst-tuning-write'), 1024);
+    assert.equal(await largestChunk({ readHighWaterMarkBytes: 2048 }, 'dst-tuning-read'), 2048);
+    assert.equal(
+      await largestChunk({ readHighWaterMarkBytes: 2048, writeHighWaterMarkBytes: 4096 }, 'dst-tuning-both'),
+      4096,
+      'writeHighWaterMarkBytes wins',
+    );
+  });
+
+  test('delivers through a SOCKS5 proxy that requires a login, a wrong password names the proxy', async () => {
+    const socks = await startSocksServer({ auth: { username: 'proxy-user', password: 'proxy-pass' } });
+    try {
+      const gate = {
+        socksProxyHost: '127.0.0.1',
+        socksProxyPort: socks.port,
+        socksProxyUsername: 'proxy-user',
+        socksProxyPassword: 'proxy-pass',
+      };
+      const dst = path.join(workDir, 'dst-socks-auth');
+      await new Delivery(makeOptions({ srcPath: makeSource(), dstPath: dst, gate })).run('deploy');
+      assert.ok(fs.existsSync(path.join(dst, 'index.html')));
+      assert.equal(socks.connectedCount(), 1);
+
+      const wrong = makeOptions({
+        srcPath: makeSource(),
+        dstPath: path.join(workDir, 'dst-socks-auth-wrong'),
+        gate: { ...gate, socksProxyPassword: 'wrong' },
+      });
+      await assert.rejects(
+        new Delivery(wrong).run('deploy'),
+        new RegExp(`server "gate"[\\s\\S]*SOCKS5 proxy 127\\.0\\.0\\.1:${socks.port}: .*[Aa]uthentication`),
+      );
+      assert.equal(socks.connectedCount(), 1, 'the proxy does not connect with a wrong password');
+    } finally {
+      await socks.close();
+    }
+  });
+
+  const unpackFailures: [ExecFailure, RegExp][] = [
+    ['reject', /Unpacking the archive on the server failed: could not run a command/],
+    ['no-exit-status', /Unpacking the archive on the server failed \(the server did not report the exit status\)/],
+    ['signal', /Unpacking the archive on the server failed \(killed by SIGKILL\)/],
+  ];
+  unpackFailures.forEach(([execFailure, expected]) => {
+    test(`unpack failure "${execFailure}" fails the delivery and removes the archive on the server`, async () => {
+      await withDirectServer({ execFailure }, `dst-exec-${execFailure}`, async (options) => {
+        const remoteBefore = listArchives(remoteTmp);
+        await assert.rejects(new Delivery(options).run('deploy'), expected);
+        assert.deepEqual(listArchives(remoteTmp), remoteBefore);
+      });
+    });
+  });
+
+  test('an archive that cannot be created on the server fails the upload', async () => {
+    await withDirectServer({ failOpen: true }, 'dst-open-fails', async (options) => {
+      const localBefore = listArchives(os.tmpdir());
+      await assert.rejects(
+        new Delivery(options).run('deploy'),
+        /Could not create the archive \/tmp\/\S+\.tgz on the server: Permission denied/,
+      );
+      assert.deepEqual(listArchives(os.tmpdir()), localBefore, 'the local archive is removed');
+    });
   });
 
   test('host key mismatch on the gate is reported', async () => {

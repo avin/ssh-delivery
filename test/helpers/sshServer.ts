@@ -28,27 +28,41 @@ export const localTmpForRemote = () => {
 // Запрос SFTP OPEN: флаги (utils.sftp.OPEN_MODE) и права, переданные при создании файла
 export type SftpOpen = { filename: string; flags: number; mode?: number };
 
+// Как ведёт себя команда распаковки: 'reject' - сервер отказывается её выполнять, 'no-exit-status' - канал
+// закрывается без кода выхода, 'signal' - команда убита сигналом
+export type ExecFailure = 'reject' | 'no-exit-status' | 'signal';
+
 export type TestSshServer = {
   port: number;
   fingerprint: string;
   close: () => Promise<void>;
   execCommands: string[];
   sftpOpens: SftpOpen[];
+  // Размеры блоков, записанных по SFTP
+  sftpWriteSizes: number[];
 };
 
 /**
- * Минимальный SSH-сервер для тестов: пароль, SFTP (только запись файлов), exec через sh, проброс TCP
+ * Минимальный SSH-сервер для тестов: пароль и ключи, SFTP (только запись файлов), exec через sh, проброс TCP
  */
 export const startSshServer = async (
   credentials: { username: string; password: string },
   {
     failWriteAfterBytes,
     sftpOnly,
+    authorizedKeys = [],
+    execFailure,
+    failOpen,
   }: {
     // Сбой записи по SFTP после стольких байтов (имитация нехватки места)
     failWriteAfterBytes?: number;
     // Вместо команды exec читает stdin как пакеты SFTP и завершается без вывода, как ForceCommand internal-sftp
     sftpOnly?: boolean;
+    // Открытые ключи (формат OpenSSH), с которыми пользователь credentials.username входит без пароля
+    authorizedKeys?: string[];
+    execFailure?: ExecFailure;
+    // SFTP OPEN всегда завершается ошибкой (например, нет прав на /tmp)
+    failOpen?: boolean;
   } = {},
 ): Promise<TestSshServer> => {
   const hostKey = utils.generateKeyPairSync('ed25519');
@@ -60,6 +74,14 @@ export const startSshServer = async (
   const remoteTmp = localTmpForRemote();
   const execCommands: string[] = [];
   const sftpOpens: SftpOpen[] = [];
+  const sftpWriteSizes: number[] = [];
+  const authorized = authorizedKeys.map((publicKey) => {
+    const parsed = utils.parseKey(publicKey);
+    if (parsed instanceof Error) {
+      throw parsed;
+    }
+    return parsed;
+  });
   // Клиенты нужны, чтобы закрыть сервер, не дожидаясь их отключения
   const clients = new Set<Connection>();
 
@@ -73,9 +95,18 @@ export const startSshServer = async (
     client.on('authentication', (ctx) => {
       if (ctx.method === 'password' && ctx.username === credentials.username && ctx.password === credentials.password) {
         ctx.accept();
-      } else {
-        ctx.reject(['password']);
+        return;
       }
+      if (ctx.method === 'publickey' && ctx.username === credentials.username) {
+        const { data } = ctx.key;
+        const key = authorized.find((candidate) => candidate.getPublicSSH().equals(data));
+        // Без подписи клиент только спрашивает, подойдёт ли ключ
+        if (key && (!ctx.signature || (ctx.blob && key.verify(ctx.blob, ctx.signature, ctx.hashAlgo) === true))) {
+          ctx.accept();
+          return;
+        }
+      }
+      ctx.reject(['password', 'publickey']);
     });
 
     client.on('ready', () => {
@@ -94,7 +125,22 @@ export const startSshServer = async (
 
         session.on('exec', (accept, reject, info) => {
           execCommands.push(info.command);
+          if (execFailure === 'reject') {
+            reject();
+            return;
+          }
           const channel = accept();
+          if (execFailure) {
+            // Скрипт из stdin не выполняется: как только ввод закончен, канал закрывается
+            channel.on('data', () => undefined);
+            channel.on('end', () => {
+              if (execFailure === 'signal') {
+                channel.exit('KILL');
+              }
+              channel.end();
+            });
+            return;
+          }
           if (sftpOnly) {
             // Как sftp-server: первые байты ввода - длина пакета; у текста она огромная, и сервер завершается с кодом 11
             let finished = false;
@@ -143,6 +189,10 @@ export const startSshServer = async (
           sftp.on('OPEN', (reqId, filename, flags, attrs) => {
             const mode = (attrs as { mode?: number } | undefined)?.mode;
             sftpOpens.push({ filename, flags, mode });
+            if (failOpen) {
+              sftp.status(reqId, STATUS_CODE.PERMISSION_DENIED, 'Permission denied');
+              return;
+            }
             if (!(flags & OPEN_MODE.WRITE)) {
               sftp.status(reqId, STATUS_CODE.OP_UNSUPPORTED);
               return;
@@ -164,6 +214,7 @@ export const startSshServer = async (
               sftp.status(reqId, STATUS_CODE.FAILURE, 'No space left on device');
               return;
             }
+            sftpWriteSizes.push(data.length);
             fs.writeSync(fd, data, 0, data.length, offset);
             sftp.status(reqId, STATUS_CODE.OK);
           });
@@ -198,6 +249,7 @@ export const startSshServer = async (
     fingerprint,
     execCommands,
     sftpOpens,
+    sftpWriteSizes,
     close: () =>
       new Promise<void>((resolve) => {
         clients.forEach((client) => client.end());

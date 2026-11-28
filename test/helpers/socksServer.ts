@@ -8,10 +8,14 @@ export type TestSocksServer = {
 };
 
 /**
- * Минимальный SOCKS5-прокси для тестов: без аутентификации, только CONNECT на IPv4.
+ * Минимальный SOCKS5-прокси для тестов: только CONNECT на IPv4.
  * delayMs задерживает ответ на CONNECT, чтобы успеть отменить подключение.
+ * С auth прокси требует логин и пароль (RFC 1929), без него работает без аутентификации.
  */
-export const startSocksServer = async ({ delayMs = 0 } = {}): Promise<TestSocksServer> => {
+export const startSocksServer = async ({
+  delayMs = 0,
+  auth,
+}: { delayMs?: number; auth?: { username: string; password: string } } = {}): Promise<TestSocksServer> => {
   const sockets = new Set<net.Socket>();
   let connected = 0;
 
@@ -20,12 +24,7 @@ export const startSocksServer = async ({ delayMs = 0 } = {}): Promise<TestSocksS
     client.on('close', () => sockets.delete(client));
     client.on('error', () => undefined);
 
-    client.once('data', (greeting) => {
-      if (greeting[0] !== 5) {
-        client.destroy();
-        return;
-      }
-      client.write(Buffer.from([5, 0]));
+    const handleConnect = () => {
       client.once('data', (request) => {
         // VER CMD RSV ATYP(1 = IPv4) ADDR(4) PORT(2)
         if (request[1] !== 1 || request[3] !== 1) {
@@ -51,6 +50,38 @@ export const startSocksServer = async ({ delayMs = 0 } = {}): Promise<TestSocksS
           upstream.on('error', () => client.destroy());
           client.on('close', () => upstream.destroy());
         }, delayMs);
+      });
+    };
+
+    client.once('data', (greeting) => {
+      // VER NMETHODS METHODS...
+      const methods = Array.from(greeting.subarray(2, 2 + greeting[1]));
+      if (greeting[0] !== 5) {
+        client.destroy();
+        return;
+      }
+      if (!auth) {
+        client.write(Buffer.from([5, 0]));
+        handleConnect();
+        return;
+      }
+      if (!methods.includes(2)) {
+        client.end(Buffer.from([5, 0xff]));
+        return;
+      }
+      client.write(Buffer.from([5, 2]));
+      client.once('data', (login) => {
+        // VER(1) ULEN UNAME PLEN PASSWD
+        const usernameLength = login[1];
+        const username = login.subarray(2, 2 + usernameLength).toString();
+        const passwordLength = login[2 + usernameLength];
+        const password = login.subarray(3 + usernameLength, 3 + usernameLength + passwordLength).toString();
+        if (username !== auth.username || password !== auth.password) {
+          client.end(Buffer.from([1, 1]));
+          return;
+        }
+        client.write(Buffer.from([1, 0]));
+        handleConnect();
       });
     });
   });

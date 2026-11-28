@@ -44,8 +44,13 @@ test('resolveConfigSources: home dir as cwd does not read files twice', () => {
 });
 
 test('loadConfig fails on a missing explicit config file', () => {
-  const missing = path.join(os.tmpdir(), `ssh-delivery-missing-${Date.now()}.js`);
-  assert.throws(() => loadConfig([missing]), /Config file not found/);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-delivery-test-'));
+  try {
+    // Пустой домашний каталог: ~/.deliveryrc* машины не должен влиять на тест
+    assert.throws(() => loadConfig([path.join(dir, 'missing.js')], { homeDir: dir }), /Config file not found/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('loadConfig reports invalid config with details', () => {
