@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { Socket } from 'net';
+import { Duplex } from 'stream';
 import { Client, ConnectConfig, createAgent } from 'ssh2';
 import { SocksClient } from 'socks';
 import { ConnectionDefaults, HostKeyCheckMode, ServerOptions } from './types';
@@ -22,6 +22,9 @@ const DELIVERY_ONLY_KEYS = [
   'umask',
   // Сокет подставляется программой (туннель / SOCKS-прокси), значение из конфига игнорируется
   'sock',
+  // hostVerifier задаётся программой и ждёт сам ключ: с hostHash ssh2 передал бы в него hex-хеш,
+  // и отпечаток никогда бы не совпал
+  'hostHash',
 ] as const;
 
 const PLAIN_SECRET_KEYS = ['password', 'passphrase', 'socksProxyPassword'] as const;
@@ -37,6 +40,8 @@ export type PreparedConnection = {
   server: ServerOptions;
   connectConfig: ConnectConfig;
   agentPath?: string;
+  // Агент отключён явно (agent: false у сервера или в корне конфига)
+  agentDisabled: boolean;
   socks?: SocksSettings;
   // Ошибка проверки ключа хоста, если подключение было отклонено из-за неё
   getHostKeyError: () => Error | undefined;
@@ -159,13 +164,59 @@ export const prepareConnection = (
     server,
     connectConfig: connectConfig as ConnectConfig,
     agentPath,
+    agentDisabled: (server.agent !== undefined ? server.agent : defaults.agent) === false,
     socks,
     getHostKeyError: () => hostKeyError,
   };
 };
 
 /**
- * Подключить ssh2-клиент к цели (при необходимости через SOCKS5-прокси).
+ * Параметры подключения к шлюзу: без username берётся имя локального пользователя
+ */
+export const withGateUsername = (
+  prepared: PreparedConnection,
+  env: NodeJS.ProcessEnv = process.env,
+): PreparedConnection => {
+  // ssh2 понимает и user как синоним username
+  const { username, user } = prepared.connectConfig as { username?: string; user?: string };
+  if (username || user) {
+    return prepared;
+  }
+  return {
+    ...prepared,
+    connectConfig: {
+      ...prepared.connectConfig,
+      username: env.TUNNELSSH_USER || env.USER || env.USERNAME || 'root',
+    },
+  };
+};
+
+/**
+ * Попросить шлюз открыть TCP-соединение до следующего сервера цепочки.
+ * Полученный поток передаётся следующему клиенту как `sock`: локальный порт не открывается,
+ * и другие процессы машины не могут воспользоваться подключением к шлюзу.
+ */
+export const forwardOut = (client: Client, host: string, port: number) =>
+  new Promise<Duplex>((resolve, reject) => {
+    client.forwardOut('127.0.0.1', 0, host, port, (error, stream) => {
+      if (error) {
+        reject(
+          new Error(
+            `the gate could not open a connection to ${host}:${port} ` +
+              `(${error.message || 'channel open failure'}). Check host and port of the next server ` +
+              `and that the gate allows TCP forwarding (AllowTcpForwarding)`,
+          ),
+        );
+        return;
+      }
+      // Ошибки канала приходят и следующему клиенту (как обрыв соединения): здесь только не даём им уронить процесс
+      stream.on('error', () => undefined);
+      resolve(stream);
+    });
+  });
+
+/**
+ * Подключить ssh2-клиент к цели: через поток от шлюза (`sock`), через SOCKS5-прокси или напрямую.
  * Ошибки подключения приходят в событие `error` клиента.
  * Возвращает функцию отключения: в отличие от `client.end()` она отменяет и подключение,
  * которое ещё ждёт SOCKS-прокси (иначе клиент подключился бы уже после отмены).
@@ -174,24 +225,28 @@ export const connectClient = (
   client: Client,
   prepared: PreparedConnection,
   target: { host: string; port: number },
+  sock?: Duplex,
 ): (() => void) => {
   const config = { ...prepared.connectConfig, host: target.host, port: target.port };
   let cancelled = false;
   const disconnect = () => {
     cancelled = true;
     client.end();
+    // Поток шлюза, который клиент ещё не начал использовать, сам не закроется
+    sock?.destroy();
   };
 
-  const connect = (sock?: Socket) => {
+  const connect = (stream?: Duplex) => {
     try {
-      client.connect(sock ? { ...config, sock } : config);
+      // ssh2 принимает любой Duplex, хотя в типах указан ReadableStream
+      client.connect(stream ? { ...config, sock: stream as unknown as ConnectConfig['sock'] } : config);
     } catch (error) {
       client.emit('error', error);
     }
   };
 
-  if (!prepared.socks) {
-    connect();
+  if (sock || !prepared.socks) {
+    connect(sock);
     return disconnect;
   }
 
@@ -251,7 +306,7 @@ export const explainConnectionError = async (error: Error, prepared: PreparedCon
     return hostKeyError;
   }
 
-  const { server, agentPath } = prepared;
+  const { server, agentPath, agentDisabled } = prepared;
   const where = `server ${describeServer(server)}`;
 
   // 'agent' - ssh2 не смог связаться с агентом, это тоже проблема аутентификации
@@ -284,7 +339,7 @@ export const explainConnectionError = async (error: Error, prepared: PreparedCon
     }
   } else if (server.password === undefined && server.privateKey === undefined) {
     hints.push(
-      process.platform === 'win32' || process.env.SSH_AUTH_SOCK
+      agentDisabled
         ? 'SSH agent is disabled for this server and no password or privateKey is set'
         : 'no authentication method: SSH_AUTH_SOCK is not set and no password or privateKey is configured',
     );

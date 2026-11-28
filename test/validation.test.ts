@@ -50,6 +50,20 @@ test('socks proxy host and port must be set together', () => {
   assert.deepEqual(errorProperties(config), []);
 });
 
+test('socks proxy is allowed only on the first server of a chain', () => {
+  const config = validConfig();
+  config.servers.web.socksProxyHost = '127.0.0.1';
+  config.servers.web.socksProxyPort = 1080;
+  assert.deepEqual(errorProperties(config), ['servers.web.socksProxyHost']);
+});
+
+test('password and passphrase must be strings', () => {
+  const config = validConfig();
+  (config.servers.web as { password: unknown }).password = 12345;
+  (config.servers.web as { passphrase: unknown }).passphrase = true;
+  assert.deepEqual(errorProperties(config).sort(), ['servers.web.passphrase', 'servers.web.password']);
+});
+
 test('task without dst is rejected', () => {
   const config = validConfig();
   delete (config.tasks.deploy as { dst?: unknown }).dst;

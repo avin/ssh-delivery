@@ -37,8 +37,15 @@ export type TestSshServer = {
  */
 export const startSshServer = async (
   credentials: { username: string; password: string },
-  // Сбой записи по SFTP после стольких байтов (имитация нехватки места)
-  { failWriteAfterBytes }: { failWriteAfterBytes?: number } = {},
+  {
+    failWriteAfterBytes,
+    sftpOnly,
+  }: {
+    // Сбой записи по SFTP после стольких байтов (имитация нехватки места)
+    failWriteAfterBytes?: number;
+    // Вместо команды exec ждёт конца stdin и завершается с кодом 0 без вывода, как ForceCommand internal-sftp
+    sftpOnly?: boolean;
+  } = {},
 ): Promise<TestSshServer> => {
   const hostKey = utils.generateKeyPairSync('ed25519');
   const parsed = utils.parseKey(hostKey.public);
@@ -83,6 +90,14 @@ export const startSshServer = async (
         session.on('exec', (accept, reject, info) => {
           execCommands.push(info.command);
           const channel = accept();
+          if (sftpOnly) {
+            channel.on('end', () => {
+              channel.exit(0);
+              channel.end();
+            });
+            channel.resume();
+            return;
+          }
           const proc = spawn('sh', ['-c', info.command]);
           proc.stdout.pipe(channel, { end: false });
           proc.stderr.pipe(channel.stderr, { end: false });

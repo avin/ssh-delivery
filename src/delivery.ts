@@ -1,7 +1,14 @@
 import { ConnectionDefaults, DeliveryOptions, ServerOptions, TaskOptions, UploadTuningOptions } from './types';
-import { connectClient, explainConnectionError, prepareConnection, PreparedConnection } from './connection';
-import createTunnel, { Tunnel } from './tunnel';
+import {
+  connectClient,
+  explainConnectionError,
+  forwardOut,
+  prepareConnection,
+  PreparedConnection,
+  withGateUsername,
+} from './connection';
 import { Client } from 'ssh2';
+import { Duplex } from 'stream';
 import os from 'os';
 import path from 'path';
 import fs from 'fs';
@@ -20,6 +27,20 @@ export const DEFAULT_UMASK = '0000';
 export const resolveUmask = (task: TaskOptions, server: ServerOptions, options: DeliveryOptions) =>
   task.dst.umask ?? server.umask ?? options.umask ?? DEFAULT_UMASK;
 const REMOTE_TMP_DIR = '/tmp';
+
+/**
+ * Завершить локальную команду вместе с запущенными из неё процессами.
+ * В Windows cmd.exe не передаёт завершение дочерним процессам (например, node из npm run build), поэтому
+ * завершаем всё дерево. В остальных ОС сигнал получает shell, а Ctrl+C и так приходит всей группе процессов.
+ */
+const killProcessTree = (proc: ChildProcess) => {
+  if (process.platform === 'win32' && proc.pid !== undefined) {
+    const taskkill = spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    taskkill.once('error', () => proc.kill());
+    return;
+  }
+  proc.kill();
+};
 
 const wait = (ms: number) =>
   new Promise<void>((resolve) => {
@@ -126,8 +147,8 @@ export const resolveServersChain = (target: ServerOptions, servers: Record<strin
   return chain.reverse();
 };
 
-// disconnect закрывает и подключение, которое ещё ждёт SOCKS-прокси (client.end() на нём ничего не делает)
-type ActiveConnection = { disconnect: () => void; tunnels: Tunnel[] };
+// disconnect закрывает все подключения цепочки, в том числе ещё ждущее SOCKS-прокси (client.end() на нём ничего не делает)
+type ActiveConnection = { disconnect: () => void };
 
 export class Delivery {
   private options!: DeliveryOptions;
@@ -135,6 +156,7 @@ export class Delivery {
   private activeConnection: ActiveConnection | null = null;
   private activeChildProcess: ChildProcess | null = null;
   private aborted = false;
+  private running = false;
 
   constructor(options: DeliveryOptions) {
     Object.keys(options.servers).forEach((key) => {
@@ -160,7 +182,6 @@ export class Delivery {
     }
     this.activeConnection = null;
     connection.disconnect();
-    connection.tunnels.forEach((tunnel) => tunnel.close());
   }
 
   private async removeArchiveFileIfExists(archivePath: string) {
@@ -204,7 +225,9 @@ export class Delivery {
    */
   async abort() {
     this.aborted = true;
-    this.activeChildProcess?.kill();
+    if (this.activeChildProcess) {
+      killProcessTree(this.activeChildProcess);
+    }
     this.closeSshConnection();
     await this.cleanupUploadArchive();
   }
@@ -214,6 +237,19 @@ export class Delivery {
    * @param taskName
    */
   async run(taskName: string) {
+    // Временный архив и подключение хранятся в экземпляре: два запуска одновременно мешали бы друг другу
+    if (this.running) {
+      throw new Error('Delivery is already running: wait for it to finish or create another Delivery instance');
+    }
+    this.running = true;
+    try {
+      await this.runTask(taskName);
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async runTask(taskName: string) {
     this.aborted = false;
 
     const taskOptions = this.options.tasks[taskName];
@@ -228,6 +264,11 @@ export class Delivery {
     }
     // Ошибки цепочки видны сразу, до запуска команд before
     resolveServersChain(dstServerOptions, this.options.servers);
+    if (!dstServerOptions.username && !(dstServerOptions as { user?: string }).user) {
+      throw new Error(
+        `Server "${dstServerOptions.name}" has no username: set servers.${dstServerOptions.name}.username`,
+      );
+    }
 
     if (taskOptions.before?.run) {
       await this.runShellCommands(taskOptions.before.run);
@@ -287,6 +328,8 @@ export class Delivery {
         proc.once('exit', (code, signal) => {
           if (code === 0) {
             resolve();
+          } else if (this.aborted) {
+            reject(new Error('Delivery aborted'));
           } else {
             const reason = code !== null ? `exit code ${code}` : `signal ${String(signal)}`;
             reject(new Error(`Command "${command}" failed with ${reason}`));
@@ -300,7 +343,8 @@ export class Delivery {
   }
 
   /**
-   * Приготовить подключение к целевому серверу (при необходимости построить цепочку туннелей)
+   * Подключиться к целевому серверу. При `via` подключения идут по цепочке: каждый шлюз открывает
+   * TCP-соединение до следующего сервера, и клиент следующего сервера работает поверх него.
    * @param serverOptions
    */
   async createSshConnection(serverOptions: ServerOptions): Promise<Client> {
@@ -315,90 +359,88 @@ export class Delivery {
     const flushWarnings = () => {
       warnings.splice(0).forEach((warning) => console.warn(`\x1b[33m  ⚠ ${warning}\x1b[0m`));
     };
-    const preparedChain = serversChain.map((server) =>
-      prepareConnection(server, defaults, (warning) => warnings.push(warning)),
-    );
+    const lastIndex = serversChain.length - 1;
+    const preparedChain = serversChain.map((server, i) => {
+      const prepared = prepareConnection(server, defaults, (warning) => warnings.push(warning));
+      return i < lastIndex ? withGateUsername(prepared) : prepared;
+    });
     flushWarnings();
 
     process.stdout.write('• Prepare SSH connection... ');
 
-    const dstConnectionTarget = {
-      host: serverOptions.host as string,
-      port: serverOptions.port as number,
+    const disconnects: (() => void)[] = [];
+    // Сначала целевой сервер, затем шлюзы в обратном порядке
+    const connection: ActiveConnection = {
+      disconnect: () =>
+        disconnects
+          .splice(0)
+          .reverse()
+          .forEach((disconnect) => disconnect()),
     };
-
-    // Первая ошибка в цепочке туннелей - настоящая причина, остальные её следствия
-    let tunnelFailure: { error: Error; prepared: PreparedConnection } | null = null;
-    const sshConnection = new Client();
-    let cancelConnect = () => {
-      sshConnection.end();
-    };
-    const connection: ActiveConnection = { disconnect: () => cancelConnect(), tunnels: [] };
     // Регистрируем сразу, чтобы abort() мог закрыть и недостроенную цепочку
     this.activeConnection = connection;
-    const dstPrepared = preparedChain[preparedChain.length - 1];
+
+    // Сервер, на шаге которого ждём результата
+    let current = 0;
+    // Первая ошибка шлюза, пришедшая после его подключения, - настоящая причина сбоя следующих серверов
+    let upstreamFailure: { error: Error; prepared: PreparedConnection } | null = null;
+    let client: Client | null = null;
 
     try {
-      // Если в цепочке несколько серверов - то нужно создавать туннели
-      for (let i = 0; i <= serversChain.length - 2; i++) {
-        const gateServer = serversChain[i];
-        const targetServer = serversChain[i + 1];
-        const prevTunnelAddress = i > 0 ? connection.tunnels[i - 1].address : null;
-
-        const tunnel = await createTunnel(
-          {
-            prepared: preparedChain[i],
-            host: prevTunnelAddress?.address || (gateServer.host as string),
-            port: prevTunnelAddress?.port || (gateServer.port as number),
-            dstHost: targetServer.host as string,
-            dstPort: targetServer.port as number,
-          },
-          (error) => {
-            tunnelFailure ||= { error, prepared: preparedChain[i] };
-          },
-        );
-        connection.tunnels.push(tunnel);
-        this.throwIfAborted();
-      }
-
-      if (connection.tunnels.length) {
-        const lastTunnelAddress = connection.tunnels[connection.tunnels.length - 1].address;
-        dstConnectionTarget.host = lastTunnelAddress.address;
-        dstConnectionTarget.port = lastTunnelAddress.port;
-      }
-
-      await new Promise<void>((resolve, reject) => {
+      let sock: Duplex | undefined;
+      for (let i = 0; i <= lastIndex; i++) {
+        current = i;
+        const hopClient = new Client();
         // Постоянный обработчик: ssh2 может выдать несколько ошибок подряд (агент, затем аутентификация),
         // а также ошибки после подключения, которые не должны ронять процесс
-        sshConnection.once('ready', () => resolve()).on('error', reject);
-        // Соединение может закрыться без ошибки (например, оборвался туннель после обмена заголовками)
-        sshConnection.once('close', () => reject(new Error('Connection closed before authentication completed')));
-        cancelConnect = connectClient(sshConnection, dstPrepared, dstConnectionTarget);
-      });
-      // abort() мог прийти, пока подключение шло через SOCKS-прокси
-      this.throwIfAborted();
+        hopClient.on('error', (error) => {
+          if (i < current) {
+            upstreamFailure ||= { error, prepared: preparedChain[i] };
+          }
+        });
+        await new Promise<void>((resolve, reject) => {
+          hopClient.once('ready', () => resolve()).on('error', reject);
+          // Соединение может закрыться без ошибки (например, оборвался канал шлюза после обмена заголовками)
+          hopClient.once('close', () => reject(new Error('Connection closed before authentication completed')));
+          const disconnect = connectClient(
+            hopClient,
+            preparedChain[i],
+            { host: serversChain[i].host as string, port: serversChain[i].port as number },
+            sock,
+          );
+          disconnects.push(disconnect);
+        });
+        // abort() мог прийти, пока подключение шло через SOCKS-прокси
+        this.throwIfAborted();
+
+        if (i < lastIndex) {
+          sock = await forwardOut(hopClient, serversChain[i + 1].host as string, serversChain[i + 1].port as number);
+          this.throwIfAborted();
+        } else {
+          client = hopClient;
+        }
+      }
     } catch (error) {
       process.stdout.write('FAIL\n');
       flushWarnings();
       if (this.activeConnection === connection) {
         this.activeConnection = null;
       }
-      cancelConnect();
-      connection.tunnels.forEach((tunnel) => tunnel.close());
+      connection.disconnect();
       if (this.aborted) {
         throw new Error('Delivery aborted');
       }
-      // Ошибку ключа хоста или аутентификации целевого сервера туннель не вызывает: до этих этапов он уже отработал,
-      // а его ошибки после - следствие закрытия соединения целевым сервером
-      const dstError = error as Error & { level?: string };
-      const isDstOwnFailure =
-        dstPrepared.getHostKeyError() !== undefined ||
-        dstError.level === 'client-authentication' ||
-        dstError.level === 'agent';
-      const failure = (!isDstOwnFailure &&
-        (tunnelFailure as { error: Error; prepared: PreparedConnection } | null)) || {
-        error: dstError,
-        prepared: dstPrepared,
+      // Ошибку ключа хоста или аутентификации сервер вызывает сам: шлюз до этих этапов уже отработал,
+      // а его ошибки после - следствие закрытия соединения сервером
+      const ownError = error as Error & { level?: string };
+      const ownPrepared = preparedChain[current];
+      const isOwnFailure =
+        ownPrepared.getHostKeyError() !== undefined ||
+        ownError.level === 'client-authentication' ||
+        ownError.level === 'agent';
+      const failure = (!isOwnFailure && (upstreamFailure as { error: Error; prepared: PreparedConnection } | null)) || {
+        error: ownError,
+        prepared: ownPrepared,
       };
       throw await explainConnectionError(failure.error, failure.prepared);
     }
@@ -406,7 +448,7 @@ export class Delivery {
     process.stdout.write('DONE\n');
     flushWarnings();
 
-    return sshConnection;
+    return client as Client;
   }
 
   /**
@@ -445,7 +487,9 @@ export class Delivery {
         portable: true,
         filter: (entryPath) => path.resolve(cwd, entryPath) !== archivePath,
       },
-      entries,
+      // Префикс ./ обязателен: имя, начинающееся с @ (например, каталог @scope), node-tar принял бы
+      // за архив, содержимое которого нужно вклеить
+      entries.map((entry) => `./${entry}`),
     );
 
     process.stdout.write('DONE\n');
@@ -597,10 +641,13 @@ export class Delivery {
     return new Promise<void>((resolve, reject) => {
       sshConnection.exec(buildUnpackCommand({ archivePath, dstPath, umask }), (err, stream) => {
         if (err) {
-          return reject(err);
+          return reject(
+            new Error(`Unpacking the archive on the server failed: could not run a command (${err.message})`),
+          );
         }
         let exitCode: number | null | undefined;
         let exitSignal: string | undefined;
+        let hasOutput = false;
         stream
           .on('exit', (code: number | null, signal?: string) => {
             exitCode = code;
@@ -608,12 +655,16 @@ export class Delivery {
           })
           .on('error', reject)
           .on('close', () => {
-            if (exitCode === 0) {
+            // Скрипт всегда печатает листинг dst.path. Успех без вывода значит, что сервер выполнил что-то другое:
+            // так ведёт себя учётная запись, ограниченная SFTP (ForceCommand internal-sftp)
+            if (exitCode === 0 && hasOutput) {
               resolve();
               return;
             }
             const reason =
-              exitCode === undefined
+              exitCode === 0
+                ? 'the server did not run the unpack command; the account may be restricted to SFTP only'
+                : exitCode === undefined
                 ? 'the server did not report the exit status'
                 : exitCode === null
                 ? `killed by ${String(exitSignal)}`
@@ -621,11 +672,15 @@ export class Delivery {
             reject(new Error(`Unpacking the archive on the server failed (${reason})`));
           })
           .on('data', (data: Buffer) => {
+            hasOutput = true;
             process.stdout.write(data);
           })
           .stderr.on('data', (data: Buffer) => {
             process.stderr.write(data);
           });
+        // Скрипт не читает stdin. Закрываем его, чтобы команда, которая всё же его ждёт (например, internal-sftp
+        // вместо shell), завершилась, а не подвесила доставку
+        stream.end();
       });
     });
   }

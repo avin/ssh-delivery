@@ -4,10 +4,12 @@ import { createHash } from 'crypto';
 import {
   connectClient,
   DEFAULT_WINDOWS_AGENT_PIPE,
+  explainConnectionError,
   fingerprintOf,
   plainSecretWarnings,
   prepareConnection,
   resolveAgent,
+  withGateUsername,
 } from '../src/connection';
 import { Client } from 'ssh2';
 import { ServerOptions } from '../src/types';
@@ -63,6 +65,7 @@ test('prepareConnection strips delivery-only options and config sock', () => {
       allowPlainPassword: true,
       umask: '022',
       sock: {} as never,
+      hostHash: 'md5',
       readyTimeout: 1234,
     }),
     {},
@@ -79,6 +82,7 @@ test('prepareConnection strips delivery-only options and config sock', () => {
     'allowPlainPassword',
     'sock',
     'umask',
+    'hostHash',
   ].forEach((key) => assert.ok(!(key in config), `${key} must not be passed to ssh2`));
   assert.equal(config.readyTimeout, 1234);
   assert.deepEqual(prepared.socks, { host: '127.0.0.1', port: 1080, username: undefined, password: undefined });
@@ -142,4 +146,28 @@ test('connectClient: disconnect cancels a connection still waiting for the SOCKS
     await socks.close();
     await sshServer.close();
   }
+});
+
+test('withGateUsername falls back to the local user only when no username or user is set', () => {
+  const prepare = (options: Partial<ServerOptions>) => prepareConnection(server(options), {}, () => undefined);
+  const env = { USER: 'local' };
+  const name = (options: Partial<ServerOptions>) =>
+    (withGateUsername(prepare(options), env).connectConfig as { username?: string }).username;
+  assert.equal(name({ username: undefined }), 'local');
+  assert.equal(name({ username: 'deploy' }), 'deploy');
+  assert.equal(name({ username: undefined, user: 'alias' } as Partial<ServerOptions>), undefined);
+});
+
+test('explainConnectionError tells an explicitly disabled agent from a missing one', async () => {
+  const authError = Object.assign(new Error('All configured authentication methods failed'), {
+    level: 'client-authentication',
+  });
+  const disabled = prepareConnection(server({ agent: false }), {}, () => undefined);
+  assert.match((await explainConnectionError(authError, disabled)).message, /SSH agent is disabled for this server/);
+
+  const globallyDisabled = prepareConnection(server(), { agent: false }, () => undefined);
+  assert.match(
+    (await explainConnectionError(authError, globallyDisabled)).message,
+    /SSH agent is disabled for this server/,
+  );
 });

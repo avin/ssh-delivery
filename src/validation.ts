@@ -49,7 +49,15 @@ const validateServers = (servers: unknown, push: (property: string, actual: unkn
     if ((server.socksProxyHost === undefined) !== (server.socksProxyPort === undefined)) {
       push(prop('socksProxyHost'), server.socksProxyHost, 'socksProxyHost and socksProxyPort must be set together');
     }
-    (['socksProxyUsername', 'socksProxyPassword'] as const).forEach((key) => {
+    if (server.socksProxyHost !== undefined && server.via !== undefined) {
+      push(
+        prop('socksProxyHost'),
+        server.socksProxyHost,
+        'SOCKS proxy can be set only on the first server of a chain (the server without via)',
+      );
+    }
+    // ssh2 молча игнорирует нестроковые значения: вместо понятной ошибки был бы отказ в аутентификации
+    (['password', 'passphrase', 'socksProxyUsername', 'socksProxyPassword'] as const).forEach((key) => {
       if (server[key] !== undefined && typeof server[key] !== 'string') {
         push(prop(key), server[key], 'must be a string');
       }

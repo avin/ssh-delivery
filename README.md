@@ -141,7 +141,7 @@ overrides the top-level one.
 Other options of the [ssh2 `connect` method](https://github.com/mscdex/ssh2#client-methods) are passed to it as is,
 for example `readyTimeout` (connection timeout in milliseconds, default `20000`), `keepaliveInterval`,
 `keepaliveCountMax`, `algorithms`, `tryKeyboard`. The program sets `hostVerifier` and `sock` itself, so values of these
-options from the config are ignored.
+options (and `hostHash`) from the config are ignored.
 
 ### Task options
 
@@ -303,7 +303,9 @@ module.exports = {
 };
 ```
 
-All SSH connections are made from your machine; a gateway only forwards a TCP connection to the next server. So:
+All SSH connections are made from your machine; a gateway only forwards a TCP connection to the next server. The
+forwarded connection is used directly, without opening a local port, so other programs on your machine cannot use it.
+So:
 
 - each server in the chain authenticates on its own, with its own options;
 - the SSH agent works for every server, agent forwarding is not needed;
@@ -331,8 +333,8 @@ gate: {
 },
 ```
 
-Set the proxy only on the first server of a chain (the server without `via`). For servers after it, the connection
-already goes through the gateways.
+The proxy can be set only on the first server of a chain (the server without `via`); on other servers it is a config
+error. For servers after the first one, the connection already goes through the gateways.
 
 ## How a task runs
 
@@ -400,6 +402,8 @@ module.exports = {
 | `Command "..." failed with exit code N`               | A command from `before.run` or `after.run` failed. Its output is printed above.                                                                                       |
 | `Source directory ... is empty, nothing to upload`    | `src.path` has no files. Check that the build in `before.run` produced them.                                                                                          |
 | `Unpacking the archive on the server failed`          | A command on the server failed (no space, no write permission for `dst.path`, `dst.path` is a file). The server output is printed above.                              |
+| `Unpacking ... the account may be restricted to SFTP` | The server did not run the unpack command: the account is limited to SFTP (`ForceCommand internal-sftp`). Use an account with shell access.                           |
+| `Server "..." has no username`                        | Set `username` of the destination server.                                                                                                                             |
 | `Config not found`                                    | No config file in the home directory, in the current directory, or at the `-c` path.                                                                                  |
 | `Config file not found: ...`                          | A file passed with `-c` does not exist.                                                                                                                               |
 | `Wrong config`                                        | The config has an invalid value. Each invalid option is listed after the message.                                                                                     |
@@ -415,3 +419,7 @@ npm test
 
 The end-to-end tests start an SSH server inside the test process and need `sh`, `tar` and `cp` (on Windows, from Git
 for Windows); without them these tests are skipped.
+
+## License
+
+[MIT](LICENSE)

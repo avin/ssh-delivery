@@ -193,6 +193,63 @@ describe('Delivery', () => {
     }
   });
 
+  test('prepareUploadArchive: names starting with @ are archived as files, not read as archives', async () => {
+    const dir = makeTmpDir();
+    fs.mkdirSync(path.join(dir, '@scope', 'pkg'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '@scope', 'pkg', 'index.js'), 'x');
+    fs.writeFileSync(path.join(dir, '@file'), 'y');
+    const delivery = new Delivery(baseOptions());
+    try {
+      const archive = await delivery.prepareUploadArchive({ ...baseOptions().tasks.deploy, src: { path: dir } });
+      const entries: string[] = [];
+      await tar.t({ file: archive, onReadEntry: (entry) => entries.push(entry.path) } as tar.TarOptionsWithAliasesFile);
+      assert.deepEqual(entries.sort(), ['./@file', './@scope/', './@scope/pkg/', './@scope/pkg/index.js']);
+    } finally {
+      await delivery.abort();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a destination server without username fails before running before-commands', async () => {
+    const dir = makeTmpDir();
+    const marker = path.join(dir, 'before-ran');
+    const touch = `${node} -e "require('fs').writeFileSync(process.argv[1], '')" ${JSON.stringify(marker)}`;
+    const options = baseOptions({ before: { run: touch } });
+    delete options.servers.web.username;
+    try {
+      await assert.rejects(new Delivery(options).run('deploy'), /Server "web" has no username/);
+      assert.equal(fs.existsSync(marker), false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('run() refuses to start while the same instance is running', async () => {
+    const delivery = new Delivery(baseOptions({ before: { run: `${node} -e "setTimeout(() => {}, 300)"` } }));
+    const first = delivery.run('deploy');
+    await assert.rejects(delivery.run('deploy'), /already running/);
+    await delivery.abort();
+    await assert.rejects(first, /Delivery aborted/);
+  });
+
+  test('abort() stops a running local command and reports the abort', async () => {
+    const dir = makeTmpDir();
+    const marker = path.join(dir, 'grandchild-finished');
+    // node запускается из shell (в Windows - из cmd.exe): abort() должен завершить и его
+    const script = `setTimeout(() => require('fs').writeFileSync(process.argv[1], ''), 1500)`;
+    const delivery = new Delivery(baseOptions());
+    try {
+      const running = delivery.runShellCommands(`${node} -e "${script}" ${JSON.stringify(marker)}`);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await delivery.abort();
+      await assert.rejects(running, /Delivery aborted/);
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      assert.equal(fs.existsSync(marker), false, 'the command started from the shell is stopped too');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('prepareUploadArchive: missing source path is an error', async () => {
     const delivery = new Delivery(baseOptions());
     await assert.rejects(
@@ -214,7 +271,7 @@ describe('Delivery', () => {
       assert.equal(path.dirname(archive), os.tmpdir());
       const entries: string[] = [];
       await tar.t({ file: archive, onReadEntry: (entry) => entries.push(entry.path) } as tar.TarOptionsWithAliasesFile);
-      assert.deepEqual(entries, ['single.txt']);
+      assert.deepEqual(entries, ['./single.txt']);
     } finally {
       await delivery.abort();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -375,6 +432,46 @@ describe('end-to-end through an SSH gate', { skip: !posix && 'no POSIX shell wit
       assert.deepEqual(listArchives(remoteTmp), remoteBefore);
     } finally {
       await failingServer.close();
+    }
+  });
+
+  test('delivers through a chain of two gates', async () => {
+    const src = makeSource();
+    fs.mkdirSync(path.join(src, '@scope'));
+    fs.writeFileSync(path.join(src, '@scope', 'pkg.js'), 'scoped');
+    const dst = path.join(workDir, 'dst-chain');
+    const options = makeOptions({ srcPath: src, dstPath: dst });
+    options.servers = {
+      gate: options.servers.gate,
+      inner: { ...options.servers.gate, via: 'gate' },
+      web: { ...options.servers.web, via: 'inner' },
+    };
+    await new Delivery(options).run('deploy');
+    assert.equal(fs.readFileSync(path.join(dst, '@scope', 'pkg.js'), 'utf8'), 'scoped');
+  });
+
+  test('hostHash from the config does not break host key verification', async () => {
+    const src = makeSource();
+    const dst = path.join(workDir, 'dst-hosthash');
+    const options = makeOptions({ srcPath: src, dstPath: dst });
+    (options.servers.web as { hostHash?: string }).hostHash = 'sha256';
+    (options.servers.gate as { hostHash?: string }).hostHash = 'md5';
+    await new Delivery(options).run('deploy');
+    assert.ok(fs.existsSync(path.join(dst, 'index.html')));
+  });
+
+  // Без таймаута регрессия подвесила бы весь прогон тестов
+  test('an account restricted to SFTP fails the delivery instead of hanging', { timeout: 20000 }, async () => {
+    const sftpOnlyServer = await startSshServer(credentials, { sftpOnly: true });
+    try {
+      const options = makeOptions({ srcPath: makeSource(), dstPath: path.join(workDir, 'dst-sftp-only') });
+      options.servers = {
+        web: { ...options.servers.web, port: sftpOnlyServer.port, hostFingerprint: sftpOnlyServer.fingerprint },
+      };
+      delete options.servers.web.via;
+      await assert.rejects(new Delivery(options).run('deploy'), /restricted to SFTP/);
+    } finally {
+      await sftpOnlyServer.close();
     }
   });
 
