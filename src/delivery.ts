@@ -17,6 +17,7 @@ import { makeRandomFileName, shellQuote } from './utils/string';
 import { ChildProcess, spawn } from 'child_process';
 import { UMASK_REGEX } from './validation';
 import { dropNullEntries } from './config';
+import { runPasswordCommand } from './passwordCommand';
 
 // Исторический дефолт: файлы доступны на запись всем, на это полагаются развёртывания с несколькими пользователями.
 // Ужесточить можно через umask в корне конфига, у сервера или dst.umask задачи (например, '022')
@@ -213,6 +214,8 @@ export class Delivery {
   private abortRemoteCleanup: Promise<void> = Promise.resolve();
   private aborted = false;
   private running = false;
+  // Пароли, полученные passwordCommand, по имени сервера: каждая команда выполняется один раз за запуск
+  private commandPasswords = new Map<string, string>();
 
   constructor(options: DeliveryOptions) {
     // Сервер или задача со значением null не заданы (при вызове из библиотеки конфиг мог не пройти loadConfig)
@@ -328,6 +331,7 @@ export class Delivery {
       throw error;
     } finally {
       this.running = false;
+      this.commandPasswords.clear();
     }
   }
 
@@ -346,12 +350,16 @@ export class Delivery {
       throw new Error(`Unknown dst server "${taskOptions.dst.server}" in task "${taskName}"`);
     }
     // Ошибки цепочки видны сразу, до запуска команд before
-    resolveServersChain(dstServerOptions, this.options.servers);
+    const serversChain = resolveServersChain(dstServerOptions, this.options.servers);
     if (!dstServerOptions.username && !(dstServerOptions as { user?: string }).user) {
       throw new Error(
         `Server "${dstServerOptions.name}" has no username: set servers.${dstServerOptions.name}.username`,
       );
     }
+
+    // Пароли запрашиваются до команд before: менеджер паролей спросит подтверждение в начале, а не после сборки,
+    // и ошибка в passwordCommand видна сразу
+    await this.resolveCommandPasswords(serversChain);
 
     if (taskOptions.before?.run) {
       await this.runShellCommands(taskOptions.before.run);
@@ -449,12 +457,38 @@ export class Delivery {
   }
 
   /**
+   * Выполнить passwordCommand серверов цепочки, пароли которых ещё не получены
+   */
+  private async resolveCommandPasswords(serversChain: ServerOptions[]) {
+    for (const server of serversChain) {
+      const command = server.passwordCommand;
+      if (typeof command !== 'string' || this.commandPasswords.has(server.name)) {
+        continue;
+      }
+      this.throwIfAborted();
+      console.info(`• Get password of server "${server.name}" (passwordCommand)`);
+      try {
+        const password = await runPasswordCommand(server.name, command, (proc) => {
+          this.activeChildProcess = proc;
+        });
+        this.commandPasswords.set(server.name, password);
+      } catch (error) {
+        throw this.aborted ? new Error('Delivery aborted') : error;
+      } finally {
+        this.activeChildProcess = null;
+      }
+    }
+    this.throwIfAborted();
+  }
+
+  /**
    * Подключиться к целевому серверу. При `via` подключения идут по цепочке: каждый шлюз открывает
    * TCP-соединение до следующего сервера, и клиент следующего сервера работает поверх него.
    * @param serverOptions
    */
   async createSshConnection(serverOptions: ServerOptions): Promise<Client> {
     const serversChain = resolveServersChain(serverOptions, this.options.servers);
+    await this.resolveCommandPasswords(serversChain);
 
     const defaults: ConnectionDefaults = {
       agent: this.options.agent,
@@ -468,8 +502,11 @@ export class Delivery {
     const lastIndex = serversChain.length - 1;
     // Имя пользователя шлюза подставляется до подготовки, чтобы сообщения об ошибках называли настоящее имя
     const preparedChain = serversChain.map((server, i) =>
-      prepareConnection(i < lastIndex ? withGateUsername(server) : server, defaults, (warning) =>
-        warnings.push(warning),
+      prepareConnection(
+        i < lastIndex ? withGateUsername(server) : server,
+        defaults,
+        (warning) => warnings.push(warning),
+        this.commandPasswords.get(server.name),
       ),
     );
     flushWarnings();

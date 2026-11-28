@@ -35,6 +35,40 @@ test('resolveAgent: explicit server value wins, false disables', () => {
 test('resolveAgent: no auto agent when password or key is set', () => {
   assert.equal(resolveAgent(server({ password: 'p' }), {}, { SSH_AUTH_SOCK: '/x' }, 'linux'), undefined);
   assert.equal(resolveAgent(server({ privateKey: 'k' }), {}, { SSH_AUTH_SOCK: '/x' }, 'linux'), undefined);
+  assert.equal(resolveAgent(server({ passwordCommand: 'cmd' }), {}, { SSH_AUTH_SOCK: '/x' }, 'linux'), undefined);
+});
+
+test('prepareConnection: passwordCommand result becomes the password, without a plain password warning', () => {
+  const warnings: string[] = [];
+  const prepared = prepareConnection(
+    server({ passwordCommand: 'op read op://Infra/web/password' }),
+    {},
+    (w) => warnings.push(w),
+    'from-command',
+  );
+  const config = prepared.connectConfig as Record<string, unknown>;
+  assert.equal(config.password, 'from-command');
+  assert.equal(prepared.password, 'from-command');
+  assert.ok(!('passwordCommand' in config), 'passwordCommand must not be passed to ssh2');
+  assert.deepEqual(warnings, []);
+});
+
+test('prepareConnection: a server with passwordCommand cannot be prepared without its result', () => {
+  assert.throws(
+    () => prepareConnection(server({ passwordCommand: 'cmd' }), {}, () => undefined),
+    /server "web": passwordCommand was not run/,
+  );
+});
+
+test('prepareConnection: keyboard-interactive is tried when a password is known, unless set explicitly', () => {
+  const tryKeyboard = (options: Partial<ServerOptions>, commandPassword?: string) =>
+    (prepareConnection(server(options), {}, () => undefined, commandPassword).connectConfig as Record<string, unknown>)
+      .tryKeyboard;
+  assert.equal(tryKeyboard({ password: 'p' }), true);
+  assert.equal(tryKeyboard({ passwordCommand: 'cmd' }, 'p'), true);
+  assert.equal(tryKeyboard({}), undefined, 'no password - nothing to answer with');
+  assert.equal(tryKeyboard({ password: 'p', tryKeyboard: false }), false);
+  assert.equal(tryKeyboard({ password: 'p', authHandler: ['password'] }), undefined);
 });
 
 test('resolveAgent: auto-detection', () => {

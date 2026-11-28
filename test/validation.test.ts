@@ -64,6 +64,32 @@ test('password and passphrase must be strings', () => {
   assert.deepEqual(errorProperties(config).sort(), ['servers.web.passphrase', 'servers.web.password']);
 });
 
+test('passwordCommand must be a non-empty string', () => {
+  const config = validConfig();
+  (config.servers.web as { passwordCommand: unknown }).passwordCommand = 'op read op://Infra/web/password';
+  assert.deepEqual(errorProperties(config), []);
+  (config.servers.web as { passwordCommand: unknown }).passwordCommand = '  ';
+  assert.deepEqual(errorProperties(config), ['servers.web.passwordCommand']);
+  (config.servers.web as { passwordCommand: unknown }).passwordCommand = ['op', 'read'];
+  assert.deepEqual(errorProperties(config), ['servers.web.passwordCommand']);
+});
+
+test('password and passwordCommand cannot be set together', () => {
+  const config = validConfig();
+  config.servers.web.passwordCommand = 'op read op://Infra/web/password';
+  config.servers.web.password = 'secret';
+  const { errors, valid } = validateConfig(config);
+  assert.equal(valid, false);
+  assert.deepEqual(
+    errors.map((error) => error.property),
+    ['servers.web.passwordCommand'],
+  );
+  assert.match(errors[0].message, /cannot be used together with password/);
+  // password: null отменяет пароль из другого конфига
+  (config.servers.web as { password: unknown }).password = null;
+  assert.deepEqual(errorProperties(config), []);
+});
+
 test('task without dst is rejected', () => {
   const config = validConfig();
   delete (config.tasks.deploy as { dst?: unknown }).dst;

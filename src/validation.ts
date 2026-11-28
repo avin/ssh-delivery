@@ -35,6 +35,7 @@ const SERVER_KEYS = [
   'username',
   'user',
   'password',
+  'passwordCommand',
   'privateKey',
   'passphrase',
   'agent',
@@ -174,6 +175,18 @@ const validateServers = (servers: unknown, push: (property: string, actual: unkn
         push(prop(key), server[key], 'must be a string');
       }
     });
+    if (server.passwordCommand !== undefined) {
+      if (!isNonEmptyString(server.passwordCommand)) {
+        push(prop('passwordCommand'), server.passwordCommand, 'must be a non-empty command string');
+      } else if (server.password !== undefined) {
+        // Непонятно, какой из двух паролей главный: молча выбрать один значило бы скрыть ошибку в конфиге
+        push(
+          prop('passwordCommand'),
+          server.passwordCommand,
+          'cannot be used together with password: remove one of them',
+        );
+      }
+    }
     if (server.privateKey !== undefined) {
       const key = server.privateKey;
       if (typeof key !== 'string' && !Buffer.isBuffer(key)) {

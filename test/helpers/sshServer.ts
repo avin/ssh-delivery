@@ -88,6 +88,7 @@ export const startSshServer = async (
     authorizedKeys = [],
     execFailure,
     failOpen,
+    keyboardInteractive,
   }: {
     // Сбой записи по SFTP после стольких байтов (имитация нехватки места)
     failWriteAfterBytes?: number;
@@ -98,6 +99,8 @@ export const startSshServer = async (
     execFailure?: ExecFailure;
     // SFTP OPEN всегда завершается ошибкой (например, нет прав на /tmp)
     failOpen?: boolean;
+    // Пароль принимается только через keyboard-interactive (как sshd с PAM и PasswordAuthentication no)
+    keyboardInteractive?: boolean;
   } = {},
 ): Promise<TestSshServer> => {
   const hostKey = utils.generateKeyPairSync('ed25519');
@@ -131,6 +134,20 @@ export const startSshServer = async (
     client.on('close', () => clients.delete(client));
     client.on('error', () => undefined);
     client.on('authentication', (ctx) => {
+      if (keyboardInteractive) {
+        if (ctx.method === 'keyboard-interactive' && ctx.username === credentials.username) {
+          ctx.prompt([{ prompt: 'Password: ', echo: false }], (answers) => {
+            if (answers.length === 1 && answers[0] === credentials.password) {
+              ctx.accept();
+            } else {
+              ctx.reject(['keyboard-interactive']);
+            }
+          });
+          return;
+        }
+        ctx.reject(['keyboard-interactive']);
+        return;
+      }
       if (ctx.method === 'password' && ctx.username === credentials.username && ctx.password === credentials.password) {
         ctx.accept();
         return;

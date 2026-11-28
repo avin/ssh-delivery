@@ -24,6 +24,8 @@ const DELIVERY_ONLY_KEYS = [
   'hostKeyCheck',
   'allowPlainPassword',
   'umask',
+  // Пароль, полученный командой, подставляется программой в password
+  'passwordCommand',
   // Сокет подставляется программой (туннель / SOCKS-прокси), значение из конфига игнорируется
   'sock',
   // hostVerifier задаётся программой и ждёт сам ключ: с hostHash ssh2 передал бы в него hex-хеш,
@@ -43,6 +45,8 @@ type SocksSettings = {
 export type PreparedConnection = {
   server: ServerOptions;
   connectConfig: ConnectConfig;
+  // Пароль сервера (из password или passwordCommand): им же отвечаем на запрос keyboard-interactive
+  password?: string;
   agentPath?: string;
   // Агент отключён явно (agent: false у сервера или в корне конфига)
   agentDisabled: boolean;
@@ -85,7 +89,7 @@ export const resolveAgent = (
   if (typeof explicit === 'string' && explicit.length) {
     return explicit;
   }
-  if (isSet(server.password) || isSet(server.privateKey)) {
+  if (isSet(server.password) || isSet(server.passwordCommand) || isSet(server.privateKey)) {
     return undefined;
   }
   if (env.SSH_AUTH_SOCK) {
@@ -113,12 +117,14 @@ export const plainSecretWarnings = (server: ServerOptions, defaults: ConnectionD
 };
 
 /**
- * Собрать параметры подключения ssh2 для сервера
+ * Собрать параметры подключения ssh2 для сервера.
+ * `commandPassword` - результат passwordCommand сервера; без него сервер с passwordCommand подготовить нельзя
  */
 export const prepareConnection = (
   server: ServerOptions,
   defaults: ConnectionDefaults,
   onWarning: (message: string) => void,
+  commandPassword?: string,
 ): PreparedConnection => {
   plainSecretWarnings(server, defaults).forEach(onWarning);
 
@@ -126,6 +132,20 @@ export const prepareConnection = (
   DELIVERY_ONLY_KEYS.forEach((key) => {
     delete connectConfig[key];
   });
+
+  let password = typeof server.password === 'string' ? server.password : undefined;
+  if (isSet(server.passwordCommand)) {
+    if (commandPassword === undefined) {
+      throw new Error(`server "${server.name}": passwordCommand was not run before connecting`);
+    }
+    password = commandPassword;
+    connectConfig.password = commandPassword;
+  }
+  // Часть серверов принимает пароль только через keyboard-interactive (PAM), а не методом password.
+  // Явно заданные tryKeyboard или authHandler не трогаем
+  if (password !== undefined && !isSet(server.tryKeyboard) && !isSet(server.authHandler)) {
+    connectConfig.tryKeyboard = true;
+  }
 
   const agentPath = resolveAgent(server, defaults);
   if (agentPath) {
@@ -177,6 +197,7 @@ export const prepareConnection = (
   return {
     server,
     connectConfig: connectConfig as ConnectConfig,
+    password,
     agentPath,
     agentDisabled: (isSet(server.agent) ? server.agent : defaults.agent) === false,
     socks,
@@ -252,6 +273,16 @@ export const connectClient = (
     // Поток шлюза, который клиент ещё не начал использовать, сам не закроется
     sock?.destroy();
   };
+
+  // Отвечаем паролем на первый запрос keyboard-interactive, на следующие (например, смена пароля или второй фактор) -
+  // пустыми строками: сервер откажет, и ошибка будет понятной. Без обработчика ssh2 ждал бы ответа до readyTimeout
+  let passwordSent = false;
+  client.on('keyboard-interactive', (_name, _instructions, _lang, prompts, finish) => {
+    const { password } = prepared;
+    const answer = password !== undefined && !passwordSent ? password : undefined;
+    passwordSent ||= answer !== undefined;
+    finish(prompts.map((prompt) => (answer !== undefined && !prompt.echo ? answer : '')));
+  });
 
   const connect = (stream?: Duplex) => {
     try {
@@ -336,7 +367,9 @@ export const explainConnectionError = async (error: Error, prepared: PreparedCon
   }
 
   const hints: string[] = [];
-  if (isSet(server.password)) {
+  if (isSet(server.passwordCommand)) {
+    hints.push('the password from passwordCommand was rejected or password login is disabled on the server');
+  } else if (isSet(server.password)) {
     hints.push('password was rejected or password login is disabled on the server');
   }
   if (isSet(server.privateKey)) {
@@ -357,7 +390,7 @@ export const explainConnectionError = async (error: Error, prepared: PreparedCon
           `Make sure your public key is in ~/.ssh/authorized_keys of user "${usernameOf(server)}" on this server`,
       );
     }
-  } else if (!isSet(server.password) && !isSet(server.privateKey)) {
+  } else if (!isSet(server.password) && !isSet(server.passwordCommand) && !isSet(server.privateKey)) {
     hints.push(
       agentDisabled
         ? 'SSH agent is disabled for this server and no password or privateKey is set'

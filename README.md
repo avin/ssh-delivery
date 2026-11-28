@@ -135,6 +135,7 @@ overrides the top-level one.
 | `via`                | string                 | —                 | Name of the gateway server to connect through. See [Server chains](#server-chains).                                   |
 | `agent`              | string \| `false`      | top-level `agent` | SSH agent for this server. See [Choosing the SSH agent](#choosing-the-ssh-agent).                                     |
 | `password`           | string                 | —                 | Password.                                                                                                             |
+| `passwordCommand`    | string                 | —                 | Command that prints the password. See [Password from a password manager](#password-from-a-password-manager).          |
 | `privateKey`         | string \| Buffer       | —                 | Private key **contents** (not a path), for example `fs.readFileSync('/home/me/.ssh/id_ed25519')`. A path is an error. |
 | `passphrase`         | string                 | —                 | Passphrase for an encrypted `privateKey`.                                                                             |
 | `hostFingerprint`    | string                 | —                 | Expected host key fingerprint, format `SHA256:<43 characters>`. See [Host key verification](#host-key-verification).  |
@@ -150,6 +151,10 @@ Other options of the [ssh2 `connect` method](https://github.com/mscdex/ssh2#clie
 for example `readyTimeout` (connection timeout in milliseconds, default `20000`), `keepaliveCountMax`, `algorithms`,
 `tryKeyboard`. The program sets `hostVerifier` and `sock` itself, so values of these options (and `hostHash`) from the
 config are ignored.
+
+If the server has `password` or `passwordCommand`, `tryKeyboard` defaults to `true`, and the program answers the
+keyboard-interactive prompt with the password: some servers accept a password only this way (PAM with
+`PasswordAuthentication no`).
 
 `keepaliveInterval` defaults to `15000` (unlike ssh2, where keepalive is off): a connection that silently drops, for
 example when a VPN reconnects, fails the task in about a minute instead of hanging it. Set `keepaliveInterval: 0` to
@@ -189,14 +194,51 @@ A server can authenticate with:
 
 - **SSH agent** — the agent keeps your private keys and signs login requests. Keys are not stored in the config and
   are not sent to the server. This is the recommended method.
-- **`password`**.
+- **`password`**, or **`passwordCommand`** that gets the password from a password manager.
 - **`privateKey`** (with `passphrase` if the key is encrypted).
 
-If several methods are available for a server, they are tried in this order: `password`, `privateKey`, SSH agent.
+If several methods are available for a server, they are tried in this order: `password`, `privateKey`, SSH agent,
+keyboard-interactive with the password.
 
 If `password`, `passphrase` or `socksProxyPassword` is set, the program prints a warning before connecting. To keep a
 secret out of the config file, read it from an environment variable: `password: process.env.WEB_SSH_PASSWORD`. To
 disable the warning, set `allowPlainPassword: true`.
+
+### Password from a password manager
+
+If a server accepts only a password, keep the password in a password manager and set `passwordCommand` instead of
+`password`. The password is not stored in the config, and no warning is printed. `password` and `passwordCommand`
+cannot be set together: such a config is an error.
+
+```js
+web: {
+  host: 'web.example.com',
+  username: 'deploy',
+  passwordCommand: 'op read op://Infra/web/password',
+},
+```
+
+Commands of some password managers:
+
+| Password manager                  | Command                                       |
+| --------------------------------- | --------------------------------------------- |
+| 1Password                         | `op read op://<vault>/<item>/password`        |
+| Bitwarden (after `bw unlock`)     | `bw get password <item>`                      |
+| macOS Keychain                    | `security find-generic-password -s <name> -w` |
+| Linux Secret Service (GNOME, KDE) | `secret-tool lookup service <name>`           |
+
+How the command runs:
+
+- Through the system shell, like `before.run`.
+- Before the commands from `before.run`, so the password manager asks for confirmation at the start of the task, not
+  after the build.
+- Only for the servers the task connects to (the destination server and its gateways), once per server.
+- The password is the output of the command without the final line break. Other spaces are kept.
+- The command can ask for a master password or confirmation in the terminal: the program reads only its output.
+- If the command exits with a non-zero code or prints nothing, the task stops. The output of the command never appears
+  in error messages.
+
+If the server rejects the password, check it with the same command in the terminal.
 
 ### Choosing the SSH agent
 
@@ -204,7 +246,7 @@ For each server, the agent is chosen by the first matching rule:
 
 1. `agent` of the server is set — this value is used.
 2. Top-level `agent` is set — this value is used.
-3. The server has `password` or `privateKey` — the agent is not used.
+3. The server has `password`, `passwordCommand` or `privateKey` — the agent is not used.
 4. The `SSH_AUTH_SOCK` environment variable is set — its value is used.
 5. On Windows — `\\.\pipe\openssh-ssh-agent`.
 6. Otherwise the agent is not used.
@@ -350,19 +392,20 @@ error. For servers after the first one, the connection already goes through the 
 
 ## How a task runs
 
-1. Commands from `before.run` run locally.
-2. The contents of `src.path` are packed into a temporary `.tgz` archive in the temporary directory of the OS. An
+1. `passwordCommand` of the destination server and its gateways runs, if set.
+2. Commands from `before.run` run locally.
+3. The contents of `src.path` are packed into a temporary `.tgz` archive in the temporary directory of the OS. An
    empty source directory is an error, reported before connecting to the server.
-3. The program connects to the destination server (through the chain, if `via` is set).
-4. The archive is uploaded over SFTP to `/tmp` on the server under a random name. The file is created new, with
+4. The program connects to the destination server (through the chain, if `via` is set).
+5. The archive is uploaded over SFTP to `/tmp` on the server under a random name. The file is created new, with
    permissions `0600` set at creation, before any data is written. If the upload fails, the partial archive is deleted
    from the server.
-5. On the server, with the `dst.umask` umask, the archive is unpacked into a temporary directory, its contents are
+6. On the server, with the `dst.umask` umask, the archive is unpacked into a temporary directory, its contents are
    copied into `dst.path`, and the contents of `dst.path` are listed. The temporary files on the server are deleted
    whether the step succeeds or fails; if the server does not run the unpack command at all, the archive is deleted
    over SFTP. If any command of this step fails, the task fails.
-6. The connection is closed, the local archive is deleted.
-7. Commands from `after.run` run locally.
+7. The connection is closed, the local archive is deleted.
+8. Commands from `after.run` run locally.
 
 All files are copied, including hidden ones (names starting with `.`). Files in `dst.path` are overwritten by files
 with the same names. Files that exist in `dst.path` but not in `src.path` are kept. New files get the permissions of
@@ -408,8 +451,11 @@ module.exports = {
 | `SSH agent at ... has no keys`                        | Add a key to the agent (`ssh-add` or the password manager).                                                                                                           |
 | `the server rejected all N key(s) from SSH agent`     | Add your public key to `~/.ssh/authorized_keys` of `username` on the server named in the message.                                                                     |
 | `password was rejected or password login is disabled` | Check `password`. The server may allow key login only.                                                                                                                |
+| `the password from passwordCommand was rejected`      | Run the command in the terminal and check its output. The server may allow key login only.                                                                            |
+| `passwordCommand failed with exit code N`             | The command from `passwordCommand` of the server named in the message failed. Its error output is printed above.                                                      |
+| `passwordCommand printed an empty password`           | The command printed nothing. Check the item name in the password manager.                                                                                             |
 | `the server rejected privateKey`                      | Check `privateKey`, `passphrase` and `authorized_keys` on the server.                                                                                                 |
-| `SSH agent is disabled for this server ...`           | The server has `agent: false` (or top-level `agent: false`) and no `password` or `privateKey`. Set one of them.                                                       |
+| `SSH agent is disabled for this server ...`           | The server has `agent: false` (or top-level `agent: false`) and no `password`, `passwordCommand` or `privateKey`. Set one of them.                                    |
 | `Host key mismatch for server ...`                    | The server presented a different key. If the key was changed on purpose, update `hostFingerprint`. Otherwise do not connect: someone may be impersonating the server. |
 | `Host key of server ... is not verified`              | `hostKeyCheck: 'strict'` is set and the server has no `hostFingerprint`. Add it.                                                                                      |
 | `the gate could not open a connection to HOST:PORT`   | The gateway named in the message cannot reach the next server. Check `host` and `port` of the next server and `AllowTcpForwarding` on the gateway.                    |

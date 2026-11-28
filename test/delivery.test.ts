@@ -821,6 +821,89 @@ describe('end-to-end through an SSH gate', { skip: !posix && 'no POSIX shell wit
     assert.ok(fs.existsSync(path.join(dst, 'index.html')));
   });
 
+  describe('passwordCommand', () => {
+    // Команда печатает пароль с переводом строки (как op read и bw get) и отмечает каждый свой запуск в файле
+    const passwordCommand = (password: string, runsFile: string) =>
+      `${node} -e "require('fs').appendFileSync(process.argv[1], 'x'); console.log(process.argv[2])" ` +
+      `${JSON.stringify(runsFile)} ${password}`;
+
+    const withPasswordCommands = (dstName: string, commands: Record<string, string>) => {
+      const options = makeOptions({ srcPath: makeSource(), dstPath: path.join(workDir, dstName) });
+      Object.entries(commands).forEach(([name, command]) => {
+        delete options.servers[name].password;
+        options.servers[name].passwordCommand = command;
+      });
+      return options;
+    };
+
+    test('passwords of the gate and the destination come from their commands, each command runs once', async () => {
+      const gateRuns = path.join(workDir, 'gate-password-runs');
+      const webRuns = path.join(workDir, 'web-password-runs');
+      const options = withPasswordCommands('dst-password-command', {
+        gate: passwordCommand(credentials.password, gateRuns),
+        web: passwordCommand(credentials.password, webRuns),
+      });
+      await new Delivery(options).run('deploy');
+      assert.ok(fs.existsSync(path.join(workDir, 'dst-password-command', 'index.html')));
+      assert.equal(fs.readFileSync(gateRuns, 'utf8'), 'x');
+      assert.equal(fs.readFileSync(webRuns, 'utf8'), 'x');
+    });
+
+    test('a failing command stops the task before before.run, its exit code is reported', async () => {
+      const marker = path.join(workDir, 'before-ran-password');
+      const options = withPasswordCommands('dst-password-command-fails', { web: `${node} -e "process.exit(3)"` });
+      options.tasks.deploy.before = { run: copyCommand(__filename, marker) };
+      await assert.rejects(
+        new Delivery(options).run('deploy'),
+        /server "web": passwordCommand failed with exit code 3/,
+      );
+      assert.equal(fs.existsSync(marker), false);
+    });
+
+    test('an empty password is an error', async () => {
+      const options = withPasswordCommands('dst-password-command-empty', { web: `${node} -e "console.log('')"` });
+      await assert.rejects(
+        new Delivery(options).run('deploy'),
+        /server "web": passwordCommand printed an empty password/,
+      );
+    });
+
+    test('a wrong password from the command is reported as such', async () => {
+      const options = withPasswordCommands('dst-password-command-wrong', {
+        web: passwordCommand('wrong', path.join(workDir, 'wrong-password-runs')),
+      });
+      await assert.rejects(
+        new Delivery(options).run('deploy'),
+        /Authentication failed on server "web"[\s\S]*the password from passwordCommand was rejected/,
+      );
+    });
+
+    test('abort() stops a running command', { timeout: 10000 }, async () => {
+      const options = withPasswordCommands('dst-password-command-abort', {
+        gate: `${node} -e "setTimeout(() => {}, 30000)"`,
+      });
+      const delivery = new Delivery(options);
+      const running = delivery.run('deploy');
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await delivery.abort();
+      await assert.rejects(running, /^Error: Delivery aborted$/);
+    });
+  });
+
+  test('a server that accepts the password only through keyboard-interactive', async () => {
+    await withDirectServer({ keyboardInteractive: true }, 'dst-keyboard-interactive', async (options) => {
+      await new Delivery(options).run('deploy');
+      assert.ok(fs.existsSync(path.join(workDir, 'dst-keyboard-interactive', 'index.html')));
+
+      options.servers.web.password = 'wrong';
+      await assert.rejects(new Delivery(options).run('deploy'), /Authentication failed on server "web"/);
+
+      delete options.servers.web.password;
+      options.servers.web.passwordCommand = `${node} -e "console.log('${credentials.password}')"`;
+      await new Delivery(options).run('deploy');
+    });
+  });
+
   test('uploadTuning sets the SFTP chunk size', async () => {
     const largestChunk = async (uploadTuning: DeliveryOptions['uploadTuning'], dstName: string) => {
       const src = makeSource();

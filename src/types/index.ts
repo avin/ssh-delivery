@@ -34,6 +34,9 @@ export type ServerOptions = Omit<ConnectConfig, 'agent'> &
     via?: string;
     // Expected host key fingerprint as printed by `ssh-keygen -lf`, e.g. SHA256:abc...
     hostFingerprint?: string;
+    // Shell command that prints the password to stdout, e.g. 'op read op://Infra/web/password'.
+    // Runs once per run, only for servers the task connects to. Cannot be set together with password.
+    passwordCommand?: string;
     socksProxyHost?: string;
     socksProxyPort?: number;
     socksProxyUsername?: string;
