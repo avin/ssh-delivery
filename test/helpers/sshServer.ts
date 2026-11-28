@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
+import { randomBytes } from 'crypto';
 import { spawn, spawnSync } from 'child_process';
 import { Connection, Server, utils } from 'ssh2';
 import { fingerprintOf } from '../../src/connection';
@@ -15,25 +16,48 @@ export const hasPosixShell = () => {
   return result.status === 0;
 };
 
+// Путь Windows к /tmp спрашивается у самого sh. cygpath из PATH может принадлежать другому окружению:
+// busybox-w32 из scoop при Git\usr\bin в PATH нашёл бы cygpath Git Bash, а у того /tmp другой.
+// Git Bash (MSYS) печатает путь Windows через pwd -W, busybox-w32 - обычным pwd (C:/tmp),
+// Cygwin - только через свой cygpath
+const WINDOWS_TMP_SCRIPT =
+  'cd /tmp && { pwd -W 2>/dev/null || { p=$(pwd); case "$p" in [A-Za-z]:*) echo "$p" ;; *) cygpath -w "$p" ;; esac; }; }';
+
+let windowsTmp: string | undefined;
+
 /**
  * Каталог, который `sh` видит как /tmp. На Windows он зависит от того, какой sh первый в PATH:
- * у Git Bash свой /tmp (путь даёт cygpath), busybox-w32 (например, из scoop) берёт /tmp в корне текущего диска,
- * а его pwd сразу печатает путь Windows (C:/tmp)
+ * у Git Bash это %TEMP%, у busybox-w32 - /tmp в корне текущего диска
  */
 export const localTmpForRemote = () => {
   if (process.platform !== 'win32') {
     return '/tmp';
   }
-  const result = spawnSync('sh', ['-c', 'cygpath -w /tmp 2>/dev/null || (cd /tmp && pwd)'], { encoding: 'utf8' });
+  if (windowsTmp) {
+    return windowsTmp;
+  }
+  const fail = (details: string) => {
+    throw new Error(`Could not find the Windows directory that sh sees as /tmp: ${details}`);
+  };
+  const result = spawnSync('sh', ['-c', WINDOWS_TMP_SCRIPT], { encoding: 'utf8' });
   const dir = result.stdout?.trim();
   if (result.status !== 0 || !dir || !/^[A-Za-z]:[\\/]/.test(dir)) {
-    throw new Error(
-      `Could not find the Windows directory that sh sees as /tmp: ${
-        dir || result.stderr || String(result.error?.message)
-      }`,
-    );
+    return fail(dir || result.stderr || String(result.error?.message));
   }
-  return path.normalize(dir);
+  // Проверка: файл, созданный в найденном каталоге, sh должен видеть как /tmp/<имя>.
+  // Иначе тесты упали бы позже и непонятно (tar: can't open '/tmp/...')
+  const probe = `ssh-delivery-probe-${randomBytes(8).toString('hex')}`;
+  const probePath = path.join(path.normalize(dir), probe);
+  fs.writeFileSync(probePath, '');
+  try {
+    if (spawnSync('sh', ['-c', `test -f /tmp/${probe}`]).status !== 0) {
+      return fail(`sh does not see ${probePath} as /tmp/${probe}`);
+    }
+  } finally {
+    fs.rmSync(probePath, { force: true });
+  }
+  windowsTmp = path.normalize(dir);
+  return windowsTmp;
 };
 
 // Запрос SFTP OPEN: флаги (utils.sftp.OPEN_MODE) и права, переданные при создании файла
