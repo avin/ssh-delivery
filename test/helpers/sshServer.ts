@@ -1,0 +1,152 @@
+import * as fs from 'fs';
+import * as net from 'net';
+import * as path from 'path';
+import { spawn, spawnSync } from 'child_process';
+import { Connection, Server, utils } from 'ssh2';
+import { fingerprintOf } from '../../src/connection';
+
+const { OPEN_MODE, STATUS_CODE } = utils.sftp;
+
+/**
+ * Есть ли POSIX-окружение для выполнения скрипта распаковки (на Windows - Git Bash)
+ */
+export const hasPosixShell = () => {
+  const result = spawnSync('sh', ['-c', 'command -v tar && command -v cp'], { encoding: 'utf8' });
+  return result.status === 0;
+};
+
+/**
+ * Каталог, который `sh` видит как /tmp (на Windows у Git Bash он свой)
+ */
+export const localTmpForRemote = () => {
+  if (process.platform !== 'win32') {
+    return '/tmp';
+  }
+  return spawnSync('cygpath', ['-w', '/tmp'], { encoding: 'utf8' }).stdout.trim();
+};
+
+export type TestSshServer = {
+  port: number;
+  fingerprint: string;
+  close: () => Promise<void>;
+  execCommands: string[];
+};
+
+/**
+ * Минимальный SSH-сервер для тестов: пароль, SFTP (только запись файлов), exec через sh, проброс TCP
+ */
+export const startSshServer = async (credentials: { username: string; password: string }): Promise<TestSshServer> => {
+  const hostKey = utils.generateKeyPairSync('ed25519');
+  const parsed = utils.parseKey(hostKey.public);
+  if (parsed instanceof Error) {
+    throw parsed;
+  }
+  const fingerprint = fingerprintOf(parsed.getPublicSSH());
+  const remoteTmp = localTmpForRemote();
+  const execCommands: string[] = [];
+  // Клиенты нужны, чтобы закрыть сервер, не дожидаясь их отключения
+  const clients = new Set<Connection>();
+
+  const mapPath = (remotePath: string) =>
+    remotePath.startsWith('/tmp/') ? path.join(remoteTmp, remotePath.slice('/tmp/'.length)) : remotePath;
+
+  const server = new Server({ hostKeys: [hostKey.private] }, (client) => {
+    clients.add(client);
+    client.on('close', () => clients.delete(client));
+    client.on('error', () => undefined);
+    client.on('authentication', (ctx) => {
+      if (ctx.method === 'password' && ctx.username === credentials.username && ctx.password === credentials.password) {
+        ctx.accept();
+      } else {
+        ctx.reject(['password']);
+      }
+    });
+
+    client.on('ready', () => {
+      client.on('tcpip', (accept, reject, info) => {
+        const socket = net.connect(info.destPort, info.destIP);
+        socket.once('error', () => reject());
+        socket.once('connect', () => {
+          const channel = accept();
+          socket.pipe(channel).pipe(socket);
+          channel.on('error', () => socket.destroy());
+        });
+      });
+
+      client.on('session', (acceptSession) => {
+        const session = acceptSession();
+
+        session.on('exec', (accept, reject, info) => {
+          execCommands.push(info.command);
+          const channel = accept();
+          const proc = spawn('sh', ['-c', info.command]);
+          proc.stdout.pipe(channel, { end: false });
+          proc.stderr.pipe(channel.stderr, { end: false });
+          proc.on('close', (code) => {
+            channel.exit(code ?? 1);
+            channel.end();
+          });
+        });
+
+        session.on('sftp', (acceptSftp) => {
+          const sftp = acceptSftp();
+          const handles = new Map<number, number>();
+          let nextHandle = 0;
+          const toHandle = (fd: number) => {
+            const id = nextHandle++;
+            handles.set(id, fd);
+            const buf = Buffer.alloc(4);
+            buf.writeUInt32BE(id, 0);
+            return buf;
+          };
+          const fromHandle = (handle: Buffer) => handles.get(handle.readUInt32BE(0));
+
+          sftp.on('OPEN', (reqId, filename, flags) => {
+            if (!(flags & OPEN_MODE.WRITE)) {
+              sftp.status(reqId, STATUS_CODE.OP_UNSUPPORTED);
+              return;
+            }
+            try {
+              sftp.handle(reqId, toHandle(fs.openSync(mapPath(filename), 'w')));
+            } catch {
+              sftp.status(reqId, STATUS_CODE.FAILURE);
+            }
+          });
+          sftp.on('WRITE', (reqId, handle, offset, data) => {
+            const fd = fromHandle(handle);
+            if (fd === undefined) {
+              sftp.status(reqId, STATUS_CODE.FAILURE);
+              return;
+            }
+            fs.writeSync(fd, data, 0, data.length, offset);
+            sftp.status(reqId, STATUS_CODE.OK);
+          });
+          sftp.on('FSETSTAT', (reqId) => sftp.status(reqId, STATUS_CODE.OK));
+          sftp.on('SETSTAT', (reqId) => sftp.status(reqId, STATUS_CODE.OK));
+          sftp.on('CLOSE', (reqId, handle) => {
+            const fd = fromHandle(handle);
+            if (fd !== undefined) {
+              fs.closeSync(fd);
+              handles.delete(handle.readUInt32BE(0));
+            }
+            sftp.status(reqId, STATUS_CODE.OK);
+          });
+        });
+      });
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as net.AddressInfo).port;
+
+  return {
+    port,
+    fingerprint,
+    execCommands,
+    close: () =>
+      new Promise<void>((resolve) => {
+        clients.forEach((client) => client.end());
+        server.close(() => resolve());
+      }),
+  };
+};

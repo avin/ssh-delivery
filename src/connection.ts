@@ -19,6 +19,9 @@ const DELIVERY_ONLY_KEYS = [
   'hostFingerprint',
   'hostKeyCheck',
   'allowPlainPassword',
+  'umask',
+  // Сокет подставляется программой (туннель / SOCKS-прокси), значение из конфига игнорируется
+  'sock',
 ] as const;
 
 const PLAIN_SECRET_KEYS = ['password', 'passphrase', 'socksProxyPassword'] as const;

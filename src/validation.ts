@@ -4,42 +4,129 @@ import revalidator from 'revalidator';
 const isAgentValue = (value: unknown) => value === undefined || value === false || typeof value === 'string';
 const isHostKeyCheck = (value: unknown) => value === undefined || value === 'warn' || value === 'strict';
 const FINGERPRINT_REGEX = /^SHA256:[A-Za-z0-9+/]{43}=?$/;
+export const UMASK_REGEX = /^[0-7]{3,4}$/;
 
-// revalidator не применяет `items` к объектам, поэтому настройки серверов проверяем вручную
-type ValidationError = { property: string; message: string; actual?: unknown };
+export type ValidationError = { property: string; message: string; actual?: unknown };
 
-const validateServersAuthOptions = (config: DeliveryOptions): ValidationError[] => {
-  const errors: ValidationError[] = [];
-  const push = (property: string, actual: unknown, message: string) => {
-    errors.push({ property, actual, message });
-  };
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+const isNonEmptyString = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
+const isPort = (value: unknown) => typeof value === 'number' && Number.isInteger(value) && value > 0 && value < 65536;
+const isUmask = (value: unknown) => value === undefined || (typeof value === 'string' && UMASK_REGEX.test(value));
+const UMASK_MESSAGE = "must be an octal string, e.g. '0000' or '022'";
 
-  Object.entries(config.servers || {}).forEach(([name, server]) => {
-    if (!server || typeof server !== 'object') {
+// revalidator не применяет `items` к объектам, поэтому серверы и задачи проверяем вручную
+const validateServers = (servers: unknown, push: (property: string, actual: unknown, message: string) => void) => {
+  if (!isObject(servers)) {
+    return;
+  }
+  Object.entries(servers).forEach(([name, server]) => {
+    const prop = (key: string) => `servers.${name}.${key}`;
+    if (!isObject(server)) {
+      push(`servers.${name}`, server, 'must be an object');
       return;
     }
+    if (!isNonEmptyString(server.host)) {
+      push(prop('host'), server.host, 'is required and must be a non-empty string');
+    }
+    if (server.port !== undefined && !isPort(server.port)) {
+      push(prop('port'), server.port, 'must be an integer from 1 to 65535');
+    }
+    if (server.username !== undefined && typeof server.username !== 'string') {
+      push(prop('username'), server.username, 'must be a string');
+    }
+    if (server.via !== undefined && !isNonEmptyString(server.via)) {
+      push(prop('via'), server.via, 'must be a server name');
+    }
+    if (server.socksProxyHost !== undefined && !isNonEmptyString(server.socksProxyHost)) {
+      push(prop('socksProxyHost'), server.socksProxyHost, 'must be a non-empty string');
+    }
+    if (server.socksProxyPort !== undefined && !isPort(server.socksProxyPort)) {
+      push(prop('socksProxyPort'), server.socksProxyPort, 'must be an integer from 1 to 65535');
+    }
+    if ((server.socksProxyHost === undefined) !== (server.socksProxyPort === undefined)) {
+      push(prop('socksProxyHost'), server.socksProxyHost, 'socksProxyHost and socksProxyPort must be set together');
+    }
+    (['socksProxyUsername', 'socksProxyPassword'] as const).forEach((key) => {
+      if (server[key] !== undefined && typeof server[key] !== 'string') {
+        push(prop(key), server[key], 'must be a string');
+      }
+    });
     if (!isAgentValue(server.agent)) {
-      push(`servers.${name}.agent`, server.agent, 'must be a path to SSH agent socket/pipe or false');
+      push(prop('agent'), server.agent, 'must be a path to SSH agent socket/pipe or false');
     }
     if (!isHostKeyCheck(server.hostKeyCheck)) {
-      push(`servers.${name}.hostKeyCheck`, server.hostKeyCheck, "must be 'warn' or 'strict'");
+      push(prop('hostKeyCheck'), server.hostKeyCheck, "must be 'warn' or 'strict'");
     }
     if (server.allowPlainPassword !== undefined && typeof server.allowPlainPassword !== 'boolean') {
-      push(`servers.${name}.allowPlainPassword`, server.allowPlainPassword, 'must be boolean');
+      push(prop('allowPlainPassword'), server.allowPlainPassword, 'must be boolean');
+    }
+    if (!isUmask(server.umask)) {
+      push(prop('umask'), server.umask, UMASK_MESSAGE);
     }
     if (
       server.hostFingerprint !== undefined &&
       (typeof server.hostFingerprint !== 'string' || !FINGERPRINT_REGEX.test(server.hostFingerprint.trim()))
     ) {
       push(
-        `servers.${name}.hostFingerprint`,
+        prop('hostFingerprint'),
         server.hostFingerprint,
         'must be SHA256 fingerprint as printed by ssh-keygen -lf, e.g. SHA256:abc...',
       );
     }
   });
+};
 
-  return errors;
+const validateTasks = (tasks: unknown, push: (property: string, actual: unknown, message: string) => void) => {
+  if (!isObject(tasks)) {
+    return;
+  }
+  Object.entries(tasks).forEach(([name, task]) => {
+    const prop = (key: string) => `tasks.${name}.${key}`;
+    if (!isObject(task)) {
+      push(`tasks.${name}`, task, 'must be an object');
+      return;
+    }
+
+    if (!isObject(task.src)) {
+      push(prop('src'), task.src, 'is required and must be an object');
+    } else if (!isNonEmptyString(task.src.path)) {
+      push(prop('src.path'), task.src.path, 'is required and must be a non-empty string');
+    }
+
+    if (!isObject(task.dst)) {
+      push(prop('dst'), task.dst, 'is required and must be an object');
+    } else {
+      if (!isNonEmptyString(task.dst.server)) {
+        push(prop('dst.server'), task.dst.server, 'is required and must be a server name');
+      }
+      if (!isNonEmptyString(task.dst.path)) {
+        push(prop('dst.path'), task.dst.path, 'is required and must be a non-empty string');
+      }
+      if (!isUmask(task.dst.umask)) {
+        push(prop('dst.umask'), task.dst.umask, UMASK_MESSAGE);
+      }
+    }
+
+    (['before', 'after'] as const).forEach((stage) => {
+      const commands = task[stage];
+      if (commands === undefined) {
+        return;
+      }
+      if (!isObject(commands)) {
+        push(prop(stage), commands, 'must be an object');
+        return;
+      }
+      const { run } = commands;
+      const valid =
+        run === undefined ||
+        isNonEmptyString(run) ||
+        (Array.isArray(run) && run.every((command) => isNonEmptyString(command)));
+      if (!valid) {
+        push(prop(`${stage}.run`), run, 'must be a command string or an array of command strings');
+      }
+    });
+  });
 };
 
 export const validateConfig = (config: DeliveryOptions) => {
@@ -80,126 +167,33 @@ export const validateConfig = (config: DeliveryOptions) => {
       servers: {
         description: 'Servers',
         type: 'object',
-        items: {
-          description: 'Server options',
-          type: 'object',
-          properties: {
-            alias: {
-              description: 'Alias',
-              type: 'string',
-              required: true,
-            },
-            host: {
-              description: 'Host',
-              type: 'string',
-              required: true,
-            },
-            port: {
-              description: 'Port',
-              type: 'number',
-              required: false,
-            },
-            socksProxyHost: {
-              description: 'SOCKS5 proxy host',
-              type: 'string',
-              required: false,
-            },
-            socksProxyPort: {
-              description: 'SOCKS5 proxy port',
-              type: 'number',
-              required: false,
-            },
-            socksProxyUsername: {
-              description: 'SOCKS5 proxy username',
-              type: 'string',
-              required: false,
-            },
-            socksProxyPassword: {
-              description: 'SOCKS5 proxy password',
-              type: 'string',
-              required: false,
-            },
-          },
-        },
+        required: true,
       },
       tasks: {
         description: 'Tasks',
         type: 'object',
-        items: {
-          description: 'Task options',
-          type: 'object',
-          properties: {
-            alias: {
-              description: 'Task alias',
-              type: 'string',
-              required: true,
-            },
-            src: {
-              description: 'Source files options',
-              type: 'object',
-              required: true,
-              properties: {
-                path: {
-                  description: 'Source files path',
-                  type: 'string',
-                  required: true,
-                },
-              },
-            },
-            dst: {
-              description: 'Destination files options',
-              type: 'object',
-              required: true,
-              properties: {
-                path: {
-                  description: 'Destination files path on remote server',
-                  type: 'string',
-                  required: true,
-                },
-                server: {
-                  description: 'Destination server name',
-                  type: 'string',
-                  required: true,
-                },
-              },
-            },
-            before: {
-              description: 'Commands before upload',
-              type: 'object',
-              required: false,
-              properties: {
-                run: {
-                  description: 'Commands to run array',
-                  type: 'array',
-                  items: {
-                    type: 'string',
-                  },
-                },
-              },
-            },
-            after: {
-              description: 'Commands after upload',
-              type: 'object',
-              required: false,
-              properties: {
-                run: {
-                  description: 'Commands to run array',
-                  type: 'array',
-                  items: {
-                    type: 'string',
-                  },
-                },
-              },
-            },
-          },
-        },
+        required: true,
       },
     },
   });
 
-  const serverErrors = validateServersAuthOptions(config);
+  const errors: ValidationError[] = (result.errors as { property: string; message: string; actual?: unknown }[]).map(
+    ({ property, message, actual }) => ({ property, message, actual }),
+  );
+  const push = (property: string, actual: unknown, message: string) => {
+    errors.push({ property, actual, message });
+  };
+  if (!isUmask(config.umask)) {
+    push('umask', config.umask, UMASK_MESSAGE);
+  }
+  validateServers(config.servers, push);
+  validateTasks(config.tasks, push);
+
   return {
-    valid: result.valid && serverErrors.length === 0,
-    errors: [...(result.errors as ValidationError[]), ...serverErrors],
+    valid: errors.length === 0,
+    errors,
   };
 };
+
+export const formatValidationErrors = (errors: ValidationError[]) =>
+  errors.map(({ property, message }) => `  ${property}: ${message}`).join('\n');

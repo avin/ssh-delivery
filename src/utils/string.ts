@@ -1,9 +1,11 @@
-export const makeRandomFileName = (length = 10) => {
-  let result = '';
-  const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  const charactersLength = characters.length;
-  for (let i = 0; i < length; i += 1) {
-    result += characters.charAt(Math.floor(Math.random() * charactersLength));
-  }
-  return `${result}_${+new Date()}`;
-};
+import { randomBytes } from 'crypto';
+
+/**
+ * Непредсказуемое имя временного файла: архив кладётся в общий /tmp на сервере
+ */
+export const makeRandomFileName = (prefix = 'ssh-delivery') => `${prefix}-${randomBytes(12).toString('hex')}`;
+
+/**
+ * Экранировать строку для POSIX shell: результат всегда один аргумент
+ */
+export const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;

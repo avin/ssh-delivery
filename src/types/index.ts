@@ -21,8 +21,15 @@ export type ConnectionDefaults = {
   hostKeyCheck?: HostKeyCheckMode;
 };
 
+// Unpacking settings that can be set globally, per server and per task (dst.umask)
+export type UnpackDefaults = {
+  // umask for unpacking on the server, octal string. Default: '0000' (files writable by everyone)
+  umask?: string;
+};
+
 export type ServerOptions = Omit<ConnectConfig, 'agent'> &
-  ConnectionDefaults & {
+  ConnectionDefaults &
+  UnpackDefaults & {
     name: string;
     via?: string;
     // Expected host key fingerprint as printed by `ssh-keygen -lf`, e.g. SHA256:abc...
@@ -33,25 +40,30 @@ export type ServerOptions = Omit<ConnectConfig, 'agent'> &
     socksProxyPassword?: string;
   };
 
+export type TaskCommands = {
+  // Local shell commands, run one after another
+  run?: string | string[];
+};
+
 export type TaskOptions = {
   name: string;
-  before?: {
-    run: string[];
-  };
-  after?: {
-    run: string[];
-  };
+  before?: TaskCommands;
+  after?: TaskCommands;
   src: {
+    // Local directory (its contents are uploaded) or a single file
     path: string;
   };
   dst: {
     server: string;
     path: string;
+    // Overrides umask of the server and the top-level umask
+    umask?: string;
   };
 };
 
-export type DeliveryOptions = ConnectionDefaults & {
-  uploadTuning?: UploadTuningOptions;
-  servers: Record<string, ServerOptions>;
-  tasks: Record<string, TaskOptions>;
-};
+export type DeliveryOptions = ConnectionDefaults &
+  UnpackDefaults & {
+    uploadTuning?: UploadTuningOptions;
+    servers: Record<string, ServerOptions>;
+    tasks: Record<string, TaskOptions>;
+  };

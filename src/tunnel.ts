@@ -1,6 +1,5 @@
 import * as net from 'net';
 import { Client, ClientChannel } from 'ssh2';
-import { Server, Socket } from 'net';
 import { connectClient, PreparedConnection } from './connection';
 
 type TunnelConfig = {
@@ -16,39 +15,64 @@ type TunnelConfig = {
   localPort?: number;
 };
 
+export type Tunnel = {
+  // Local address to connect to instead of dstHost:dstPort
+  address: net.AddressInfo;
+  // Stop listening and drop all forwarded connections
+  close: () => void;
+};
+
 const SRC_HOST = '127.0.0.1';
 const SRC_PORT = 0;
 
 /**
- * Локальный TCP-сервер: каждое входящее соединение пробрасывается через SSH-сервер-шлюз
- * на dstHost:dstPort. Ошибки шлюза приходят в событие `error` сервера.
+ * Поднять туннель: локальный TCP-сервер, каждое входящее соединение которого пробрасывается
+ * через SSH-сервер-шлюз на dstHost:dstPort. Сервер закрывается сам, когда последнее соединение завершено.
+ * Обработчик onError обязателен: без него ошибка шлюза уронит процесс.
  */
-function createServer(config: TunnelConfig): Server {
-  const connections: (Client | Socket)[] = [];
-  let connectionCount = 0;
+function createTunnel(config: TunnelConfig, onError: (error: Error) => void): Promise<Tunnel> {
+  const env = process.env;
+  const prepared: PreparedConnection = {
+    ...config.prepared,
+    connectConfig: {
+      ...config.prepared.connectConfig,
+      // Без username для шлюза берём имя локального пользователя
+      username: config.prepared.connectConfig.username || env.TUNNELSSH_USER || env.USER || env.USERNAME || 'root',
+    },
+  };
 
-  const server = net.createServer((netConnection: Socket) => {
-    connectionCount++;
+  const sockets = new Set<net.Socket>();
+  const clients = new Set<Client>();
+
+  const server = net.createServer((netConnection: net.Socket) => {
+    sockets.add(netConnection);
+    const sshConnection = new Client();
+    clients.add(sshConnection);
+
     netConnection.on('error', (error) => {
       server.emit('error', error);
     });
     netConnection.on('close', () => {
-      connectionCount--;
-      if (connectionCount === 0) {
+      sockets.delete(netConnection);
+      clients.delete(sshConnection);
+      sshConnection.end();
+      if (sockets.size === 0) {
         setTimeout(() => {
-          if (connectionCount === 0) {
+          if (sockets.size === 0) {
             server.close();
           }
         }, 2);
       }
     });
 
-    const sshConnection = new Client();
-    netConnection.on('close', () => sshConnection.end());
     sshConnection.on('error', (error) => {
       // Без шлюза соединению дальше некуда идти: закрываем, чтобы следующий участник цепочки не ждал таймаута
       netConnection.destroy();
       server.emit('error', error);
+    });
+    // Шлюз мог закрыть соединение и без ошибки
+    sshConnection.on('close', () => {
+      netConnection.destroy();
     });
     sshConnection.on('ready', () => {
       sshConnection.forwardOut(SRC_HOST, SRC_PORT, config.dstHost, config.dstPort, (err, sshStream: ClientChannel) => {
@@ -58,43 +82,33 @@ function createServer(config: TunnelConfig): Server {
           return;
         }
         sshStream.on('error', () => {
-          server.close();
+          netConnection.destroy();
+        });
+        sshStream.on('close', () => {
+          netConnection.destroy();
         });
         netConnection.pipe(sshStream).pipe(netConnection);
       });
     });
 
-    connections.push(sshConnection, netConnection);
-    connectClient(sshConnection, config.prepared, { host: config.host, port: config.port });
+    connectClient(sshConnection, prepared, { host: config.host, port: config.port });
   });
 
-  server.on('close', () => {
-    connections.forEach((connection) => {
-      connection.end();
-    });
-  });
+  const close = () => {
+    server.close();
+    sockets.forEach((socket) => socket.destroy());
+    clients.forEach((client) => client.end());
+    sockets.clear();
+    clients.clear();
+  };
 
-  return server;
-}
-
-/**
- * Поднять туннель. Обработчик onError обязателен: без него ошибка шлюза уронит процесс.
- */
-function createTunnel(config: TunnelConfig, onError: (error: Error) => void): Promise<Server> {
   return new Promise((resolve, reject) => {
-    const env = process.env;
-    const prepared: PreparedConnection = {
-      ...config.prepared,
-      connectConfig: {
-        ...config.prepared.connectConfig,
-        // Как и раньше: без username для шлюза берём имя локального пользователя
-        username: config.prepared.connectConfig.username || env.TUNNELSSH_USER || env.USER || env.USERNAME || 'root',
-      },
-    };
-    const server = createServer({ ...config, prepared });
     server.on('error', onError);
-    server.once('listening', () => resolve(server));
     server.once('error', reject);
+    server.once('listening', () => {
+      server.removeListener('error', reject);
+      resolve({ address: server.address() as net.AddressInfo, close });
+    });
     server.listen(config.localPort ?? 0, config.localHost ?? '127.0.0.1');
   });
 }

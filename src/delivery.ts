@@ -1,16 +1,24 @@
-#!/usr/bin/env node
-
 import { ConnectionDefaults, DeliveryOptions, ServerOptions, TaskOptions, UploadTuningOptions } from './types';
 import { connectClient, explainConnectionError, prepareConnection, PreparedConnection } from './connection';
-import createTunnel from './tunnel';
-import { Server as NetServer } from 'net';
-import net from 'net';
+import createTunnel, { Tunnel } from './tunnel';
 import { Client } from 'ssh2';
+import os from 'os';
 import path from 'path';
 import fs from 'fs';
 import * as tar from 'tar';
-import { makeRandomFileName } from './utils/string';
-import { spawn } from 'child_process';
+import { makeRandomFileName, shellQuote } from './utils/string';
+import { ChildProcess, spawn } from 'child_process';
+
+// Исторический дефолт: файлы доступны на запись всем, на это полагаются развёртывания с несколькими пользователями.
+// Ужесточить можно через umask в корне конфига, у сервера или dst.umask задачи (например, '022')
+export const DEFAULT_UMASK = '0000';
+
+/**
+ * umask распаковки: задача важнее сервера, сервер важнее глобальной настройки
+ */
+export const resolveUmask = (task: TaskOptions, server: ServerOptions, options: DeliveryOptions) =>
+  task.dst.umask ?? server.umask ?? options.umask ?? DEFAULT_UMASK;
+const REMOTE_TMP_DIR = '/tmp';
 
 const wait = (ms: number) =>
   new Promise<void>((resolve) => {
@@ -30,10 +38,70 @@ const resolveHighWaterMark = (value: number | undefined): number | undefined => 
   return intValue;
 };
 
+/**
+ * Скрипт распаковки архива на сервере. Выполняется через `sh -c`, поэтому не зависит от login shell пользователя.
+ * Временные файлы удаляются при любом исходе, код выхода - первой упавшей команды.
+ */
+export const buildUnpackCommand = ({
+  archivePath,
+  dstPath,
+  umask = DEFAULT_UMASK,
+}: {
+  archivePath: string;
+  dstPath: string;
+  umask?: string;
+}) => {
+  const q = shellQuote;
+  const extractDir = `${archivePath}_extr`;
+  const script = [
+    `trap ${q(`rm -rf ${q(archivePath)} ${q(extractDir)}`)} EXIT`,
+    `umask ${umask}`,
+    `mkdir -p ${q(dstPath)}`,
+    // Без -p: каталог не должен существовать заранее (общий /tmp)
+    `mkdir ${q(extractDir)}`,
+    `tar zxf ${q(archivePath)} -C ${q(extractDir)}`,
+    `cp -r ${q(`${extractDir}/.`)} ${q(dstPath)}`,
+    `echo ${q(dstPath)}`,
+    `ls -alh ${q(dstPath)}`,
+  ].join(' && ');
+  return `sh -c ${q(script)}`;
+};
+
+/**
+ * Цепочка серверов от первого шлюза до целевого
+ */
+export const resolveServersChain = (target: ServerOptions, servers: Record<string, ServerOptions>) => {
+  const chain: ServerOptions[] = [];
+  const visited = new Set<string>();
+  let server: ServerOptions = target;
+  for (;;) {
+    if (visited.has(server.name)) {
+      throw new Error(
+        `via chain of server "${target.name}" has a loop: ${[...chain.map((s) => s.name), server.name].join(' -> ')}`,
+      );
+    }
+    visited.add(server.name);
+    chain.push(server);
+    if (!server.via) {
+      break;
+    }
+    const viaServer = servers[server.via];
+    if (!viaServer) {
+      throw new Error(`via server "${server.via}" for server "${server.name}" not found`);
+    }
+    server = viaServer;
+  }
+  return chain.reverse();
+};
+
+type ActiveConnection = { client: Client; tunnels: Tunnel[] };
+
 export class Delivery {
   private options!: DeliveryOptions;
   private activeUploadArchivePath: string | null = null;
-  private activeSshConnection: Client | null = null;
+  private activeConnection: ActiveConnection | null = null;
+  private activeChildProcess: ChildProcess | null = null;
+  private aborted = false;
 
   constructor(options: DeliveryOptions) {
     Object.keys(options.servers).forEach((key) => {
@@ -46,16 +114,20 @@ export class Delivery {
     this.options = options;
   }
 
-  private closeSshConnection(connection?: Client | null) {
-    const connectionToClose = connection || this.activeSshConnection;
-    if (!connectionToClose) {
+  private throwIfAborted() {
+    if (this.aborted) {
+      throw new Error('Delivery aborted');
+    }
+  }
+
+  private closeSshConnection() {
+    const connection = this.activeConnection;
+    if (!connection) {
       return;
     }
-
-    connectionToClose.end();
-    if (this.activeSshConnection === connectionToClose) {
-      this.activeSshConnection = null;
-    }
+    this.activeConnection = null;
+    connection.client.end();
+    connection.tunnels.forEach((tunnel) => tunnel.close());
   }
 
   private async removeArchiveFileIfExists(archivePath: string) {
@@ -82,8 +154,8 @@ export class Delivery {
     }
   }
 
-  private async cleanupUploadArchive(archivePath?: string) {
-    const pathToCleanup = archivePath || this.activeUploadArchivePath;
+  private async cleanupUploadArchive() {
+    const pathToCleanup = this.activeUploadArchivePath;
     if (!pathToCleanup) {
       return;
     }
@@ -94,7 +166,12 @@ export class Delivery {
     }
   }
 
+  /**
+   * Прервать выполнение: остановить локальную команду, закрыть подключение, удалить временный архив
+   */
   async abort() {
+    this.aborted = true;
+    this.activeChildProcess?.kill();
     this.closeSshConnection();
     await this.cleanupUploadArchive();
   }
@@ -104,76 +181,84 @@ export class Delivery {
    * @param taskName
    */
   async run(taskName: string) {
+    this.aborted = false;
+
     const taskOptions = this.options.tasks[taskName];
     if (!taskOptions) {
-      throw new Error('unknown task');
+      const tasks = Object.keys(this.options.tasks);
+      throw new Error(`Unknown task "${taskName}". Available tasks: ${tasks.length ? tasks.join(', ') : 'none'}`);
     }
 
     const dstServerOptions = this.options.servers[taskOptions.dst.server];
     if (!dstServerOptions) {
-      throw new Error('unknown dst server');
+      throw new Error(`Unknown dst server "${taskOptions.dst.server}" in task "${taskName}"`);
     }
+    // Ошибки цепочки видны сразу, до запуска команд before
+    resolveServersChain(dstServerOptions, this.options.servers);
 
     if (taskOptions.before?.run) {
       await this.runShellCommands(taskOptions.before.run);
     }
+    this.throwIfAborted();
 
     const dstSshConnection = await this.createSshConnection(dstServerOptions);
-    this.activeSshConnection = dstSshConnection;
-    let uploadingArchivePath = '';
     try {
-      uploadingArchivePath = await this.prepareUploadArchive(taskOptions);
-      this.activeUploadArchivePath = uploadingArchivePath;
-      const remoteArchivePath = `/tmp/${uploadingArchivePath.split(path.sep).slice(-1)[0]}`;
+      this.throwIfAborted();
+      const uploadingArchivePath = await this.prepareUploadArchive(taskOptions);
+      this.throwIfAborted();
+      // Имя на сервере независимо от локального: при доставке на localhost это иначе был бы один и тот же файл
+      const remoteArchivePath = path.posix.join(REMOTE_TMP_DIR, `${makeRandomFileName()}.tgz`);
       await this.uploadFile({
         sshConnection: dstSshConnection,
         srcPath: uploadingArchivePath,
         dstPath: remoteArchivePath,
         uploadTuning: this.options.uploadTuning,
       });
+      this.throwIfAborted();
       await this.unpackArchiveOnRemoteServer({
         sshConnection: dstSshConnection,
         archivePath: remoteArchivePath,
         dstPath: taskOptions.dst.path,
+        umask: resolveUmask(taskOptions, dstServerOptions, this.options),
       });
     } finally {
-      await this.cleanupUploadArchive(uploadingArchivePath || undefined);
-      this.closeSshConnection(dstSshConnection);
+      await this.cleanupUploadArchive();
+      this.closeSshConnection();
     }
 
-    if (taskOptions.after) {
+    this.throwIfAborted();
+    if (taskOptions.after?.run) {
       await this.runShellCommands(taskOptions.after.run);
     }
   }
 
+  /**
+   * Выполнить локальные команды по очереди в системном shell (cmd.exe в Windows, /bin/sh в остальных ОС)
+   */
   async runShellCommands(commands: string | string[]) {
-    if (typeof commands === 'string') {
-      commands = [commands];
-    }
+    const commandsList = typeof commands === 'string' ? [commands] : commands;
     const line1 = '================================';
     const line2 = '--------------------------------';
-    for (const command of commands) {
+    for (const command of commandsList) {
+      this.throwIfAborted();
       console.info(`${line1}\n• Run: ${command}\n${line2}`);
       await new Promise<void>((resolve, reject) => {
-        const [mainCommand, ...args] = command.split(' ');
+        const proc = spawn(command, { shell: true, stdio: 'inherit' });
+        this.activeChildProcess = proc;
 
-        const proc = spawn(mainCommand, args);
-
-        proc.stdout.on('data', function (data) {
-          console.info('\x1b[1m', (data as Buffer).toString(), '\x1b[0m');
+        proc.once('error', (error) => {
+          reject(new Error(`Failed to run command "${command}": ${error.message}`));
         });
-
-        proc.stderr.on('data', function (data) {
-          console.error('\x1b[31m', (data as Buffer).toString(), '\x1b[0m');
-        });
-
-        proc.on('exit', function (code) {
+        proc.once('exit', (code, signal) => {
           if (code === 0) {
             resolve();
           } else {
-            reject();
+            const reason = code !== null ? `exit code ${code}` : `signal ${String(signal)}`;
+            reject(new Error(`Command "${command}" failed with ${reason}`));
           }
         });
+      }).finally(() => {
+        this.activeChildProcess = null;
       });
       console.info(`${line1}\n\n`);
     }
@@ -184,21 +269,7 @@ export class Delivery {
    * @param serverOptions
    */
   async createSshConnection(serverOptions: ServerOptions): Promise<Client> {
-    const serversChain: ServerOptions[] = (() => {
-      const result: ServerOptions[] = [];
-      const addServerToChain = (server: ServerOptions) => {
-        result.push(server);
-        if (server.via) {
-          const viaServer = this.options.servers[server.via];
-          if (!viaServer) {
-            throw new Error(`via server "${server.via}" for dst server "${server.name}" not found`);
-          }
-          addServerToChain(viaServer);
-        }
-      };
-      addServerToChain(serverOptions);
-      return result;
-    })().reverse();
+    const serversChain = resolveServersChain(serverOptions, this.options.servers);
 
     const defaults: ConnectionDefaults = {
       agent: this.options.agent,
@@ -223,52 +294,60 @@ export class Delivery {
 
     // Первая ошибка в цепочке туннелей - настоящая причина, остальные её следствия
     let tunnelFailure: { error: Error; prepared: PreparedConnection } | null = null;
-    const tunnelsChain: NetServer[] = [];
-    const closeTunnels = () => {
-      tunnelsChain.forEach((tunnel) => tunnel.close());
-    };
-
-    // Если в цепочке несколько серверов - то нужно создавать тунели
-    for (let i = 0; i <= serversChain.length - 2; i++) {
-      const gateServer = serversChain[i];
-      const targetServer = serversChain[i + 1];
-      const prevTunnelAddress = i > 0 ? (tunnelsChain[i - 1].address() as net.AddressInfo) : null;
-
-      const tunnel = await createTunnel(
-        {
-          prepared: preparedChain[i],
-          host: prevTunnelAddress?.address || (gateServer.host as string),
-          port: prevTunnelAddress?.port || (gateServer.port as number),
-          dstHost: targetServer.host as string,
-          dstPort: targetServer.port as number,
-        },
-        (error) => {
-          tunnelFailure ||= { error, prepared: preparedChain[i] };
-        },
-      );
-      tunnelsChain.push(tunnel);
-    }
-
-    if (tunnelsChain.length) {
-      const lastTunnelAddress = tunnelsChain[tunnelsChain.length - 1].address() as net.AddressInfo;
-      dstConnectionTarget.host = lastTunnelAddress.address;
-      dstConnectionTarget.port = lastTunnelAddress.port;
-    }
-
     const sshConnection = new Client();
+    const connection: ActiveConnection = { client: sshConnection, tunnels: [] };
+    // Регистрируем сразу, чтобы abort() мог закрыть и недостроенную цепочку
+    this.activeConnection = connection;
     const dstPrepared = preparedChain[preparedChain.length - 1];
 
     try {
+      // Если в цепочке несколько серверов - то нужно создавать туннели
+      for (let i = 0; i <= serversChain.length - 2; i++) {
+        const gateServer = serversChain[i];
+        const targetServer = serversChain[i + 1];
+        const prevTunnelAddress = i > 0 ? connection.tunnels[i - 1].address : null;
+
+        const tunnel = await createTunnel(
+          {
+            prepared: preparedChain[i],
+            host: prevTunnelAddress?.address || (gateServer.host as string),
+            port: prevTunnelAddress?.port || (gateServer.port as number),
+            dstHost: targetServer.host as string,
+            dstPort: targetServer.port as number,
+          },
+          (error) => {
+            tunnelFailure ||= { error, prepared: preparedChain[i] };
+          },
+        );
+        connection.tunnels.push(tunnel);
+        this.throwIfAborted();
+      }
+
+      if (connection.tunnels.length) {
+        const lastTunnelAddress = connection.tunnels[connection.tunnels.length - 1].address;
+        dstConnectionTarget.host = lastTunnelAddress.address;
+        dstConnectionTarget.port = lastTunnelAddress.port;
+      }
+
       await new Promise<void>((resolve, reject) => {
-        // Постоянный обработчик: ssh2 может выдать несколько ошибок подряд (агент, затем аутентификация)
+        // Постоянный обработчик: ssh2 может выдать несколько ошибок подряд (агент, затем аутентификация),
+        // а также ошибки после подключения, которые не должны ронять процесс
         sshConnection.once('ready', () => resolve()).on('error', reject);
+        // Соединение может закрыться без ошибки (например, оборвался туннель после обмена заголовками)
+        sshConnection.once('close', () => reject(new Error('Connection closed before authentication completed')));
         connectClient(sshConnection, dstPrepared, dstConnectionTarget);
       });
     } catch (error) {
       process.stdout.write('FAIL\n');
       flushWarnings();
+      if (this.activeConnection === connection) {
+        this.activeConnection = null;
+      }
       sshConnection.end();
-      closeTunnels();
+      connection.tunnels.forEach((tunnel) => tunnel.close());
+      if (this.aborted) {
+        throw new Error('Delivery aborted');
+      }
       const failure = (tunnelFailure as { error: Error; prepared: PreparedConnection } | null) || {
         error: error as Error,
         prepared: dstPrepared,
@@ -283,24 +362,40 @@ export class Delivery {
   }
 
   /**
-   * Подготовить архив для загрузки
+   * Подготовить архив для загрузки во временном каталоге ОС
    * @param taskOptions
    */
   async prepareUploadArchive(taskOptions: TaskOptions): Promise<string> {
     process.stdout.write('• Prepare archive... ');
 
-    const archivePath = path.resolve(process.cwd(), `${makeRandomFileName()}.tgz`);
     const srcPath = path.resolve(taskOptions.src.path);
+    let srcStat: fs.Stats;
+    try {
+      srcStat = fs.statSync(srcPath);
+    } catch (error) {
+      throw new Error(`Source path ${srcPath} is not accessible: ${(error as Error).message}`);
+    }
 
-    // TODO проверить если srcPath это файл
+    const [cwd, entries] = srcStat.isDirectory()
+      ? [srcPath, fs.readdirSync(srcPath)]
+      : [path.dirname(srcPath), [path.basename(srcPath)]];
+    if (!entries.length) {
+      throw new Error(`Source directory ${srcPath} is empty, nothing to upload`);
+    }
+
+    const archivePath = path.join(os.tmpdir(), `${makeRandomFileName()}.tgz`);
+    // Регистрируем до создания: при ошибке или прерывании недописанный архив тоже удалится
+    this.activeUploadArchivePath = archivePath;
 
     await tar.c(
       {
         gzip: true,
         file: archivePath,
-        cwd: srcPath,
+        cwd,
+        portable: true,
+        filter: (entryPath) => path.resolve(cwd, entryPath) !== archivePath,
       },
-      fs.readdirSync(srcPath),
+      entries,
     );
 
     process.stdout.write('DONE\n');
@@ -389,6 +484,11 @@ export class Delivery {
           return done(err);
         }
         clearTimeout(sftpOpenTimeout);
+        if (settled) {
+          // Таймаут уже сработал: сессия больше не нужна
+          sftp.end();
+          return;
+        }
         sftp.on('error', (sftpError: Error) => {
           done(sftpError);
         });
@@ -400,9 +500,7 @@ export class Delivery {
           chunkSize?: number;
           step: (transferred: number, chunk: number, total: number) => void;
         } = {
-          step: (transferred: number, chunk: number, total: number) => {
-            void chunk;
-            void total;
+          step: (transferred: number) => {
             renderProgress(transferred);
           },
         };
@@ -410,12 +508,9 @@ export class Delivery {
           fastPutOptions.chunkSize = preferredChunkSize;
         }
 
-        sftp.fastPut(srcPath, dstPath, fastPutOptions, (fastPutError?: Error) => {
-          if (fastPutError) {
-            done(fastPutError);
-            return;
-          }
-          done();
+        sftp.fastPut(srcPath, dstPath, fastPutOptions, (fastPutError?: Error | null) => {
+          sftp.end();
+          done(fastPutError || undefined);
         });
       });
     });
@@ -423,42 +518,54 @@ export class Delivery {
     process.stdout.write(' DONE\n');
   }
 
+  /**
+   * Распаковать загруженный архив в каталог назначения на сервере
+   */
   unpackArchiveOnRemoteServer({
     sshConnection,
     archivePath,
     dstPath,
+    umask,
   }: {
     sshConnection: Client;
     archivePath: string;
     dstPath: string;
+    umask?: string;
   }) {
     process.stdout.write('• Unpack archive on server: \n');
     return new Promise<void>((resolve, reject) => {
-      sshConnection.exec(
-        `mkdir -p ${dstPath} && \
-umask 0000 && \
-mkdir -p ${archivePath}_extr
-tar zxf ${archivePath} -C ${archivePath}_extr && \
-cp -r ${archivePath}_extr/. ${dstPath} && \
-rm ${archivePath}* -rf &&
-echo ${dstPath} && \
-ls -alh ${dstPath} `,
-        (err, stream) => {
-          if (err) {
-            return reject(err);
-          }
-          stream
-            .on('close', () => {
+      sshConnection.exec(buildUnpackCommand({ archivePath, dstPath, umask }), (err, stream) => {
+        if (err) {
+          return reject(err);
+        }
+        let exitCode: number | null | undefined;
+        let exitSignal: string | undefined;
+        stream
+          .on('exit', (code: number | null, signal?: string) => {
+            exitCode = code;
+            exitSignal = signal;
+          })
+          .on('error', reject)
+          .on('close', () => {
+            if (exitCode === 0) {
               resolve();
-            })
-            .on('data', (data: string) => {
-              process.stdout.write(data);
-            })
-            .stderr.on('data', (data: string) => {
-              process.stderr.write(data);
-            });
-        },
-      );
+              return;
+            }
+            const reason =
+              exitCode === undefined
+                ? 'the server did not report the exit status'
+                : exitCode === null
+                ? `killed by ${String(exitSignal)}`
+                : `exit code ${exitCode}`;
+            reject(new Error(`Unpacking the archive on the server failed (${reason})`));
+          })
+          .on('data', (data: Buffer) => {
+            process.stdout.write(data);
+          })
+          .stderr.on('data', (data: Buffer) => {
+            process.stderr.write(data);
+          });
+      });
     });
   }
 }

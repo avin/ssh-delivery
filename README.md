@@ -50,10 +50,10 @@ The package installs two equivalent commands: `delivery` and `d`.
 delivery <task> [-c <config file>]...
 ```
 
-| Argument         | Description                                                                                                                                    |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `<task>`         | Task name from the `tasks` section.                                                                                                            |
-| `-c`, `--config` | Path to a config file. Can be repeated: `-c servers.js -c tasks.js`. When set, the default config files in the current directory are not read. |
+| Argument         | Description                                                                                                                                                                |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<task>`         | Task name from the `tasks` section.                                                                                                                                        |
+| `-c`, `--config` | Path to a config file. Can be repeated: `-c servers.js -c tasks.js`. When set, the default config files in the current directory are not read. A missing file is an error. |
 
 Exit codes: `0` — success, `1` — error, `130` — interrupted with Ctrl+C, `143` — terminated with SIGTERM. When
 interrupted, the program closes the SSH connection and deletes the local temporary archive.
@@ -71,8 +71,9 @@ Files are read in this order:
 Default names, in reading order: `.deliveryrc`, `.deliveryrc.js`, `.deliveryrc.cjs`, `.delivery.config.js`,
 `delivery.config.js`, `.delivery.config.cjs`, `delivery.config.cjs`.
 
-All found files are deeply merged; a value from a later file overrides the same value from an earlier one. At least
-one file must exist.
+All found files are deeply merged; a value from a later file overrides the same value from an earlier one. Arrays
+(for example `before.run`) are not merged: an array from a later file replaces the whole array. At least one file must
+exist.
 
 This lets you describe servers once in `~/.deliveryrc.js` and keep only tasks in project configs:
 
@@ -109,9 +110,10 @@ module.exports = {
 | `hostKeyCheck`       | `'warn'` \| `'strict'` | `'warn'` | What to do with servers that have no `hostFingerprint`. See [Host key verification](#host-key-verification). |
 | `allowPlainPassword` | boolean                | `false`  | `true` disables warnings about passwords in the config.                                                      |
 | `uploadTuning`       | object                 | —        | Upload chunk size. See [Upload tuning](#upload-tuning).                                                      |
+| `umask`              | string                 | `'0000'` | umask for files unpacked on the servers. See [File permissions](#file-permissions).                          |
 
-`agent`, `hostKeyCheck` and `allowPlainPassword` can also be set for a single server; the server value overrides the
-top-level one.
+`agent`, `hostKeyCheck`, `allowPlainPassword` and `umask` can also be set for a single server; the server value
+overrides the top-level one.
 
 ### Server options
 
@@ -128,6 +130,7 @@ top-level one.
 | `hostFingerprint`    | string                 | —                 | Expected host key fingerprint, format `SHA256:<43 characters>`. See [Host key verification](#host-key-verification). |
 | `hostKeyCheck`       | `'warn'` \| `'strict'` | top-level value   | Overrides the top-level `hostKeyCheck` for this server.                                                              |
 | `allowPlainPassword` | boolean                | top-level value   | `true` disables warnings about `password`, `passphrase` and `socksProxyPassword` of this server.                     |
+| `umask`              | string                 | top-level `umask` | umask for files unpacked on this server. See [File permissions](#file-permissions).                                  |
 | `socksProxyHost`     | string                 | —                 | SOCKS5 proxy host. See [SOCKS5 proxy](#socks5-proxy).                                                                |
 | `socksProxyPort`     | number                 | —                 | SOCKS5 proxy port.                                                                                                   |
 | `socksProxyUsername` | string                 | —                 | SOCKS5 proxy user name, if the proxy requires authentication.                                                        |
@@ -140,18 +143,18 @@ options from the config are ignored.
 
 ### Task options
 
-| Option       | Type     | Description                                                                                                        |
-| ------------ | -------- | ------------------------------------------------------------------------------------------------------------------ |
-| `src.path`   | string   | **Required.** Local directory whose contents are uploaded. Relative paths are resolved from the current directory. |
-| `dst.server` | string   | **Required.** Name of the destination server from `servers`.                                                       |
-| `dst.path`   | string   | **Required.** Directory on the server. Created if it does not exist.                                               |
-| `before.run` | string[] | Local commands to run before the upload.                                                                           |
-| `after.run`  | string[] | Local commands to run after the upload.                                                                            |
+| Option       | Type               | Description                                                                                                                              |
+| ------------ | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `src.path`   | string             | **Required.** Local directory whose contents are uploaded, or a single file. Relative paths are resolved from the current directory.     |
+| `dst.server` | string             | **Required.** Name of the destination server from `servers`.                                                                             |
+| `dst.path`   | string             | **Required.** Directory on the server. Created if it does not exist.                                                                     |
+| `dst.umask`  | string             | umask for files unpacked by this task. Overrides `umask` of the server and the top-level one. See [File permissions](#file-permissions). |
+| `before.run` | string \| string[] | Local commands to run before the upload.                                                                                                 |
+| `after.run`  | string \| string[] | Local commands to run after the upload.                                                                                                  |
 
-Commands in `before.run` and `after.run` run on the local machine, in the current directory, one after another. They
-are run without a shell: the command line is split by spaces, so quotes, pipes (`|`), redirects (`>`) and `&&` are not
-supported. To run something complex, put it in an npm script or a shell script and call that. If a command exits with
-a non-zero code, the task stops.
+Commands in `before.run` and `after.run` run on the local machine, in the current directory, one after another,
+through the system shell (`cmd.exe` on Windows, `/bin/sh` elsewhere). Quotes, pipes, redirects and `&&` work as in that
+shell, and commands such as `npm` work on Windows too. If a command exits with a non-zero code, the task stops.
 
 ### Upload tuning
 
@@ -333,18 +336,43 @@ already goes through the gateways.
 
 1. Commands from `before.run` run locally.
 2. The program connects to the destination server (through the chain, if `via` is set).
-3. The contents of `src.path` are packed into a temporary `.tgz` archive in the current directory.
-4. The archive is uploaded over SFTP to `/tmp` on the server.
-5. On the server, the archive is unpacked into a temporary directory, its contents are copied into `dst.path`, and the
-   temporary files are deleted. Then the contents of `dst.path` are listed.
+3. The contents of `src.path` are packed into a temporary `.tgz` archive in the temporary directory of the OS. An
+   empty source directory is an error.
+4. The archive is uploaded over SFTP to `/tmp` on the server under a random name.
+5. On the server, with the `dst.umask` umask, the archive is unpacked into a temporary directory, its contents are
+   copied into `dst.path`, and the contents of `dst.path` are listed. The temporary files on the server are deleted
+   whether the step succeeds or fails. If any command of this step fails, the task fails.
 6. The local archive is deleted, the connection is closed.
 7. Commands from `after.run` run locally.
 
 All files are copied, including hidden ones (names starting with `.`). Files in `dst.path` are overwritten by files
-with the same names. Files that exist in `dst.path` but not in `src.path` are kept.
+with the same names. Files that exist in `dst.path` but not in `src.path` are kept. New files get permissions from
+`dst.umask`; permissions of existing files are not changed.
 
-The destination server must support SFTP and have a POSIX shell with `mkdir`, `tar`, `cp` and `rm`, and the user must
-be able to write to `/tmp` and `dst.path`.
+The destination server must support SFTP and have `/bin/sh` with `mkdir`, `tar`, `cp` and `rm` (the commands run
+through `sh -c`, so the login shell of the user does not matter), and the user must be able to write to `/tmp` and
+`dst.path`.
+
+## File permissions
+
+Files and directories created on the server get permissions from the umask, chosen by the first rule that is set:
+
+1. `dst.umask` of the task.
+2. `umask` of the destination server.
+3. Top-level `umask`.
+4. `'0000'`.
+
+With the default `'0000'` everyone on the server can read and overwrite the uploaded files, so other users can update
+them later. To allow writing only to the owner, set `'022'`; to keep write access for the group, set `'002'`:
+
+```js
+module.exports = {
+  umask: '022', // for all servers
+  servers: {
+    shared: { host: 'shared.example.com', username: 'deploy', umask: '0000' }, // for this server
+  },
+};
+```
 
 ## Error messages
 
@@ -358,6 +386,24 @@ be able to write to `/tmp` and `dst.path`.
 | `SSH agent is disabled for this server ...`           | The server has `agent: false` (or top-level `agent: false`) and no `password` or `privateKey`. Set one of them.                                                       |
 | `Host key mismatch for server ...`                    | The server presented a different key. If the key was changed on purpose, update `hostFingerprint`. Otherwise do not connect: someone may be impersonating the server. |
 | `Host key of server ... is not verified`              | `hostKeyCheck: 'strict'` is set and the server has no `hostFingerprint`. Add it.                                                                                      |
-| `via server "..." for dst server "..." not found`     | `via` names a server that is not in `servers`.                                                                                                                        |
+| `via server "..." for server "..." not found`         | `via` names a server that is not in `servers`.                                                                                                                        |
+| `via chain of server "..." has a loop`                | Servers refer to each other through `via` in a circle. The message shows the circle.                                                                                  |
+| `Unknown task "..."`                                  | No task with this name. The message lists the available tasks.                                                                                                        |
+| `Command "..." failed with exit code N`               | A command from `before.run` or `after.run` failed. Its output is printed above.                                                                                       |
+| `Source directory ... is empty, nothing to upload`    | `src.path` has no files. Check that the build in `before.run` produced them.                                                                                          |
+| `Unpacking the archive on the server failed`          | A command on the server failed (no space, no write permission for `dst.path`, `dst.path` is a file). The server output is printed above.                              |
 | `Config not found`                                    | No config file in the home directory, in the current directory, or at the `-c` path.                                                                                  |
-| `Wrong config`                                        | The config has an invalid value. The details are printed above the message.                                                                                           |
+| `Config file not found: ...`                          | A file passed with `-c` does not exist.                                                                                                                               |
+| `Wrong config`                                        | The config has an invalid value. Each invalid option is listed after the message.                                                                                     |
+
+## Development
+
+```sh
+npm install
+npm run typecheck
+npm run lint
+npm test
+```
+
+The end-to-end tests start an SSH server inside the test process and need `sh`, `tar` and `cp` (on Windows, from Git
+for Windows); without them these tests are skipped.

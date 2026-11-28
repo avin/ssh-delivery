@@ -6,9 +6,9 @@
     "resolveJsonModule": true,
 
     /* Basic Options */
-    "target": "es5",
+    "target": "es2020",
     "module": "commonjs",
-    "lib": ["es5", "es6"],
+    "lib": ["es2020"],
     // "allowJs": true,
     // "checkJs": true,
     // "jsx": "preserve",

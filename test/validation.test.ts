@@ -1,0 +1,105 @@
+import { test } from 'node:test';
+import * as assert from 'node:assert/strict';
+import { validateConfig } from '../src/validation';
+import { DeliveryOptions } from '../src/types';
+
+const validConfig = (): DeliveryOptions =>
+  ({
+    servers: {
+      gate: { host: 'gate.example.com', username: 'deploy' },
+      web: { host: '10.0.0.5', port: 2222, username: 'deploy', via: 'gate' },
+    },
+    tasks: {
+      deploy: {
+        before: { run: 'npm run build' },
+        after: { run: ['echo done', 'echo again'] },
+        src: { path: './build' },
+        dst: { server: 'web', path: '/var/www/html', umask: '002' },
+      },
+    },
+  } as unknown as DeliveryOptions);
+
+const errorProperties = (config: unknown) =>
+  validateConfig(config as DeliveryOptions).errors.map((error) => error.property);
+
+test('valid config passes', () => {
+  const result = validateConfig(validConfig());
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.valid, true);
+});
+
+test('server without host is rejected', () => {
+  const config = validConfig();
+  delete (config.servers.web as { host?: string }).host;
+  assert.deepEqual(errorProperties(config), ['servers.web.host']);
+});
+
+test('server port must be a valid port number', () => {
+  const config = validConfig();
+  (config.servers.web as { port: unknown }).port = '22';
+  assert.deepEqual(errorProperties(config), ['servers.web.port']);
+  (config.servers.web as { port: unknown }).port = 70000;
+  assert.deepEqual(errorProperties(config), ['servers.web.port']);
+});
+
+test('socks proxy host and port must be set together', () => {
+  const config = validConfig();
+  config.servers.gate.socksProxyHost = '127.0.0.1';
+  assert.deepEqual(errorProperties(config), ['servers.gate.socksProxyHost']);
+  config.servers.gate.socksProxyPort = 1080;
+  assert.deepEqual(errorProperties(config), []);
+});
+
+test('task without dst is rejected', () => {
+  const config = validConfig();
+  delete (config.tasks.deploy as { dst?: unknown }).dst;
+  assert.deepEqual(errorProperties(config), ['tasks.deploy.dst']);
+});
+
+test('task without src.path is rejected', () => {
+  const config = validConfig();
+  (config.tasks.deploy.src as { path?: string }).path = '';
+  assert.deepEqual(errorProperties(config), ['tasks.deploy.src.path']);
+});
+
+test('run must be a string or an array of strings', () => {
+  const config = validConfig();
+  (config.tasks.deploy.before as { run: unknown }).run = ['ok', 42];
+  assert.deepEqual(errorProperties(config), ['tasks.deploy.before.run']);
+});
+
+test('umask must be an octal string', () => {
+  const config = validConfig();
+  (config.tasks.deploy.dst as { umask: unknown }).umask = '0999';
+  assert.deepEqual(errorProperties(config), ['tasks.deploy.dst.umask']);
+  (config.tasks.deploy.dst as { umask: unknown }).umask = 22;
+  assert.deepEqual(errorProperties(config), ['tasks.deploy.dst.umask']);
+});
+
+test('top-level and server umask are checked', () => {
+  const config = validConfig();
+  config.umask = '022';
+  config.servers.web.umask = '0002';
+  assert.deepEqual(errorProperties(config), []);
+  (config as { umask: unknown }).umask = 'rw';
+  (config.servers.web as { umask: unknown }).umask = 0;
+  assert.deepEqual(errorProperties(config).sort(), ['servers.web.umask', 'umask']);
+});
+
+test('bad top-level values are reported', () => {
+  const config = validConfig() as unknown as Record<string, unknown>;
+  config.hostKeyCheck = 'never';
+  config.agent = 1;
+  const properties = new Set(errorProperties(config));
+  assert.ok(properties.has('agent'));
+  assert.ok(properties.has('hostKeyCheck'));
+  assert.equal(validateConfig(config as unknown as DeliveryOptions).valid, false);
+});
+
+test('hostFingerprint format is checked', () => {
+  const config = validConfig();
+  config.servers.web.hostFingerprint = 'MD5:aa:bb';
+  assert.deepEqual(errorProperties(config), ['servers.web.hostFingerprint']);
+  config.servers.web.hostFingerprint = `SHA256:${'A'.repeat(43)}`;
+  assert.deepEqual(errorProperties(config), []);
+});

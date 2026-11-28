@@ -1,0 +1,105 @@
+import { test } from 'node:test';
+import * as assert from 'node:assert/strict';
+import { createHash } from 'crypto';
+import {
+  DEFAULT_WINDOWS_AGENT_PIPE,
+  fingerprintOf,
+  plainSecretWarnings,
+  prepareConnection,
+  resolveAgent,
+} from '../src/connection';
+import { ServerOptions } from '../src/types';
+
+const server = (options: Partial<ServerOptions> = {}): ServerOptions => ({
+  name: 'web',
+  host: 'example.com',
+  port: 22,
+  username: 'deploy',
+  ...options,
+});
+
+test('resolveAgent: explicit server value wins, false disables', () => {
+  assert.equal(resolveAgent(server({ agent: '/sock' }), { agent: false }, {}, 'linux'), '/sock');
+  assert.equal(resolveAgent(server({ agent: false }), { agent: '/sock' }, { SSH_AUTH_SOCK: '/x' }, 'linux'), undefined);
+  assert.equal(resolveAgent(server(), { agent: '/global' }, {}, 'linux'), '/global');
+});
+
+test('resolveAgent: no auto agent when password or key is set', () => {
+  assert.equal(resolveAgent(server({ password: 'p' }), {}, { SSH_AUTH_SOCK: '/x' }, 'linux'), undefined);
+  assert.equal(resolveAgent(server({ privateKey: 'k' }), {}, { SSH_AUTH_SOCK: '/x' }, 'linux'), undefined);
+});
+
+test('resolveAgent: auto-detection', () => {
+  assert.equal(resolveAgent(server(), {}, { SSH_AUTH_SOCK: '/x' }, 'linux'), '/x');
+  assert.equal(resolveAgent(server(), {}, {}, 'win32'), DEFAULT_WINDOWS_AGENT_PIPE);
+  assert.equal(resolveAgent(server(), {}, {}, 'linux'), undefined);
+});
+
+test('fingerprintOf matches ssh-keygen format', () => {
+  const key = Buffer.from('test-key');
+  const expected = `SHA256:${createHash('sha256').update(key).digest('base64').replace(/=+$/, '')}`;
+  assert.equal(fingerprintOf(key), expected);
+  assert.ok(!fingerprintOf(key).endsWith('='));
+});
+
+test('plainSecretWarnings respects allowPlainPassword', () => {
+  assert.equal(plainSecretWarnings(server({ password: 'p' }), {}).length, 1);
+  assert.equal(plainSecretWarnings(server({ password: 'p', allowPlainPassword: true }), {}).length, 0);
+  assert.equal(plainSecretWarnings(server({ password: 'p' }), { allowPlainPassword: true }).length, 0);
+});
+
+test('prepareConnection strips delivery-only options and config sock', () => {
+  const prepared = prepareConnection(
+    server({
+      via: 'gate',
+      agent: false,
+      hostFingerprint: `SHA256:${'A'.repeat(43)}`,
+      socksProxyHost: '127.0.0.1',
+      socksProxyPort: 1080,
+      allowPlainPassword: true,
+      umask: '022',
+      sock: {} as never,
+      readyTimeout: 1234,
+    }),
+    {},
+    () => undefined,
+  );
+  const config = prepared.connectConfig as Record<string, unknown>;
+  [
+    'name',
+    'via',
+    'agent',
+    'hostFingerprint',
+    'socksProxyHost',
+    'socksProxyPort',
+    'allowPlainPassword',
+    'sock',
+    'umask',
+  ].forEach((key) => assert.ok(!(key in config), `${key} must not be passed to ssh2`));
+  assert.equal(config.readyTimeout, 1234);
+  assert.deepEqual(prepared.socks, { host: '127.0.0.1', port: 1080, username: undefined, password: undefined });
+});
+
+test('hostVerifier: mismatch and strict mode reject, warn mode warns', () => {
+  const key = Buffer.from('host-key');
+  const verify = (options: Partial<ServerOptions>, hostKeyCheck?: 'warn' | 'strict') => {
+    const warnings: string[] = [];
+    const prepared = prepareConnection(server(options), { hostKeyCheck }, (w) => warnings.push(w));
+    const verifier = prepared.connectConfig.hostVerifier as unknown as (key: Buffer) => boolean;
+    return { accepted: verifier(key), warnings, error: prepared.getHostKeyError() };
+  };
+
+  assert.equal(verify({ hostFingerprint: fingerprintOf(key) }).accepted, true);
+
+  const mismatch = verify({ hostFingerprint: `SHA256:${'A'.repeat(43)}` });
+  assert.equal(mismatch.accepted, false);
+  assert.match(String(mismatch.error?.message), /Host key mismatch/);
+
+  const strict = verify({}, 'strict');
+  assert.equal(strict.accepted, false);
+  assert.match(String(strict.error?.message), /not verified/);
+
+  const warn = verify({});
+  assert.equal(warn.accepted, true);
+  assert.equal(warn.warnings.length, 1);
+});

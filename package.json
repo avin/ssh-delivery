@@ -14,7 +14,10 @@
   "scripts": {
     "build": "tsc",
     "start": "ts-node ./src/cli.ts",
-    "prepublishOnly": "npm run build",
+    "typecheck": "tsc --noEmit -p tsconfig.eslint.json",
+    "lint": "eslint src test --ext .ts",
+    "test": "node --require ts-node/register --test test/validation.test.ts test/config.test.ts test/connection.test.ts test/delivery.test.ts",
+    "prepublishOnly": "npm run typecheck && npm run lint && npm test && npm run build",
     "format": "prettier --write \"**/*.{js,ts,md,cjs}\" -c"
   },
   "files": [
@@ -34,7 +37,7 @@
     "@types/lodash": "^4.14.182",
     "@types/node": "^18.19.130",
     "@types/revalidator": "^0.3.8",
-    "@types/ssh2": "^0.5.52",
+    "@types/ssh2": "^1.15.5",
     "@types/yargs": "^17.0.10",
     "@typescript-eslint/eslint-plugin": "^5.27.1",
     "@typescript-eslint/parser": "^5.27.1",
